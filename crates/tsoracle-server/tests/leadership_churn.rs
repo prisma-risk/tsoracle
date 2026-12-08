@@ -29,7 +29,9 @@
 //! in that state for subsequent calls. Transient and permanent driver errors
 //! must map to `UNAVAILABLE` and `INTERNAL` respectively, without poisoning
 //! state. A separate test pins that `serve_with_shutdown` exits with the watch's
-//! error when `run_leader_watch` returns `Err`.
+//! error when `run_leader_watch` returns `Err`. Another test pins that a fence
+//! persist that fails with `NotLeader` keeps the leader watch running, so the
+//! next leader event fences again and restores serving.
 //!
 //! The timing-fragile fence retry / sustained-churn tests live in
 //! `leadership_churn_dst.rs`, where they run deterministically under turmoil's
@@ -46,27 +48,27 @@ use tsoracle_core::Epoch;
 use tsoracle_proto::v1::{GetTsRequest, tso_service_client::TsoServiceClient};
 use tsoracle_server::test_fakes::{InMemoryDriver, MockClock};
 use tsoracle_server::test_support::{
-    BootedServer, boot_server, wait_for_grpc_handshake, wait_until_not_serving, wait_until_serving,
+    BootedServer, boot_server, wait_for_grpc_handshake, wait_until, wait_until_not_serving,
+    wait_until_serving,
 };
 use tsoracle_server::{Server, ServerError, ServingState};
 
-/// Wraps `InMemoryDriver` and lets a test inject one specific error from the
-/// next `persist_high_water` call after the leader-transition fence has been
-/// persisted. The fence persist itself succeeds (so the server reaches
-/// `Serving`); only the *next* persist — the one triggered by an extension —
-/// returns the injected error.
+/// Wraps `InMemoryDriver` and injects one error on the selected `persist_high_water` call.
+/// The first call is the initial fence, and the second can be an extension or another fence.
 struct FaultyPersistDriver {
     inner: Arc<InMemoryDriver>,
     persists_observed: AtomicUsize,
-    inject_after_first: Mutex<Option<ConsensusError>>,
+    inject_on_call: usize,
+    inject: Mutex<Option<ConsensusError>>,
 }
 
 impl FaultyPersistDriver {
-    fn new(inner: Arc<InMemoryDriver>, inject: ConsensusError) -> Self {
+    fn new(inner: Arc<InMemoryDriver>, inject_on_call: usize, inject: ConsensusError) -> Self {
         Self {
             inner,
             persists_observed: AtomicUsize::new(0),
-            inject_after_first: Mutex::new(Some(inject)),
+            inject_on_call,
+            inject: Mutex::new(Some(inject)),
         }
     }
 }
@@ -82,13 +84,10 @@ impl ConsensusDriver for FaultyPersistDriver {
     }
 
     async fn persist_high_water(&self, at_least: u64, epoch: Epoch) -> Result<u64, ConsensusError> {
-        let prior_count = self.persists_observed.fetch_add(1, Ordering::SeqCst);
-        if prior_count == 0 {
-            // Let the leader-transition fence persist succeed so the server
-            // reaches Serving and the allocator gets a valid epoch.
-            return self.inner.persist_high_water(at_least, epoch).await;
-        }
-        if let Some(err) = self.inject_after_first.lock().take() {
+        let call = self.persists_observed.fetch_add(1, Ordering::SeqCst) + 1;
+        if call == self.inject_on_call
+            && let Some(err) = self.inject.lock().take()
+        {
             return Err(err);
         }
         self.inner.persist_high_water(at_least, epoch).await
@@ -204,11 +203,67 @@ async fn boot_serving<D: ConsensusDriver + 'static>(
     (booted, clock)
 }
 
+#[tokio::test]
+async fn discarded_high_water_fence_recovers_on_next_leader_event() {
+    let in_memory = Arc::new(InMemoryDriver::new());
+    // This is the openraft high-water discard mapping after the node has lost leadership.
+    let faulty = Arc::new(FaultyPersistDriver::new(
+        in_memory.clone(),
+        1,
+        ConsensusError::NotLeader { observed: None },
+    ));
+    let server = Server::builder()
+        .consensus_driver(faulty.clone())
+        .clock(Arc::new(MockClock::new(1_000)))
+        .build()
+        .unwrap();
+    let mut state_rx = server.subscribe();
+
+    in_memory.become_leader(Epoch(1));
+    let (_router, watch) = server.into_router().unwrap();
+    let timeout = Duration::from_secs(5);
+    tokio::time::timeout(timeout, state_rx.changed())
+        .await
+        .expect("first fence did not start")
+        .unwrap();
+    assert!(matches!(
+        *state_rx.borrow(),
+        ServingState::NotServing { .. }
+    ));
+
+    in_memory.become_follower_with_epoch(None, Some(Epoch(2)));
+    tokio::time::timeout(
+        timeout,
+        wait_until(&mut state_rx, |state| {
+            matches!(
+                state,
+                ServingState::NotServing {
+                    leader_epoch: Some(Epoch(2)),
+                    ..
+                }
+            )
+        }),
+    )
+    .await
+    .expect("leader watch did not process the follower event after the discard");
+    assert_eq!(faulty.persists_observed.load(Ordering::SeqCst), 1);
+    assert_eq!(in_memory.current_high_water(), 0);
+
+    in_memory.become_leader(Epoch(3));
+    tokio::time::timeout(timeout, wait_until_serving(&mut state_rx))
+        .await
+        .expect("next leader event did not restore serving");
+    assert_eq!(faulty.persists_observed.load(Ordering::SeqCst), 2);
+    assert!(in_memory.current_high_water() > 0);
+    watch.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extend_window_maps_not_leader_to_failed_precondition_with_hint() {
     let in_memory = Arc::new(InMemoryDriver::new());
     let faulty = Arc::new(FaultyPersistDriver::new(
         in_memory.clone(),
+        2,
         ConsensusError::NotLeader {
             observed: Some(Epoch(7)),
         },
@@ -261,6 +316,7 @@ async fn extend_window_maps_fenced_to_failed_precondition_with_hint() {
     let in_memory = Arc::new(InMemoryDriver::new());
     let faulty = Arc::new(FaultyPersistDriver::new(
         in_memory.clone(),
+        2,
         ConsensusError::Fenced {
             expected: Epoch(1),
             current: Epoch(2),
@@ -301,6 +357,7 @@ async fn extend_window_maps_transient_driver_to_unavailable() {
     let in_memory = Arc::new(InMemoryDriver::new());
     let faulty = Arc::new(FaultyPersistDriver::new(
         in_memory.clone(),
+        2,
         ConsensusError::TransientDriver(Box::new(std::io::Error::other("flap"))),
     ));
 
@@ -331,6 +388,7 @@ async fn extend_window_maps_permanent_driver_to_internal() {
     let in_memory = Arc::new(InMemoryDriver::new());
     let faulty = Arc::new(FaultyPersistDriver::new(
         in_memory.clone(),
+        2,
         ConsensusError::PermanentDriver(Box::new(std::io::Error::other("corrupted"))),
     ));
 
