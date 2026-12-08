@@ -21,14 +21,11 @@
 //  limitations under the License.
 //
 
-//! tonic-based peer transport for openraft 0.10.
-//!
-//! Uses `RaftNetworkV2` (the modern API in 0.10). `RaftNetwork` (V1) was
-//! removed in 0.10.0-alpha.20 and redirects to `openraft-legacy`.
+//! tonic-based peer transport for openraft with compatible rolling-upgrade messages.
 //!
 //! Wire format:
 //!   - `AppendEntries` / `Vote`: a `RaftMessage { bytes payload }` where
-//!     `payload` is a postcard-encoded openraft request or response.
+//!     `payload` uses postcard. Append replies keep the legacy response layout.
 //!   - `Snapshot`: a *client-streaming* RPC of `SnapshotChunk` messages.
 //!     One `header` chunk (postcard-encoded vote + meta), then `SNAPSHOT_CHUNK_SIZE`
 //!     byte `data` chunks until end-of-stream. The receiver reassembles the
@@ -49,11 +46,12 @@ use openraft::error::{NetworkError, RPCError, StreamingError, Unreachable};
 use openraft::errors::ReplicationClosed;
 use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, SnapshotResponse, TransferLeaderRequest,
+    AppendEntriesRequest, AppendResult, SnapshotResponse, TransferLeaderRequest,
     TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 use openraft::storage::RaftStateMachine;
-use openraft::type_config::alias::{SnapshotOf, VoteOf};
+use openraft::type_config::alias::{LogIdOf, SnapshotOf, VoteOf};
+use openraft_legacy::network_v1::AppendEntriesResponse;
 use tokio::sync::Mutex;
 use tonic::transport::{Channel, ClientTlsConfig};
 
@@ -383,7 +381,7 @@ impl RaftNetworkV2<TypeConfig> for PeerNetwork {
         &mut self,
         rpc: AppendEntriesRequest<TypeConfig>,
         option: RPCOption,
-    ) -> Result<AppendEntriesResponse<TypeConfig>, RPCError<TypeConfig>> {
+    ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
         let mut c = self.client().await?;
         let payload =
             postcard::to_stdvec(&rpc).map_err(|err| RPCError::Network(NetworkError::new(&err)))?;
@@ -400,9 +398,7 @@ impl RaftNetworkV2<TypeConfig> for PeerNetwork {
         .await?;
         let _version = wire::readable_version(reply.format_version)
             .map_err(|err| RPCError::Network(NetworkError::new(&std::io::Error::other(err))))?;
-        let body: AppendEntriesResponse<TypeConfig> = postcard::from_bytes(&reply.payload)
-            .map_err(|err| RPCError::Network(NetworkError::new(&err)))?;
-        Ok(body)
+        decode_append_reply(&reply.payload, &rpc)
     }
 
     /// Forward a leadership-transfer request to the target peer. openraft calls
@@ -571,7 +567,7 @@ where
             .await
             .map_err(|e| tonic::Status::internal(e.to_string()))?;
         let payload =
-            postcard::to_stdvec(&resp).map_err(|e| tonic::Status::internal(e.to_string()))?;
+            encode_append_reply(resp).map_err(|e| tonic::Status::internal(e.to_string()))?;
         Ok(tonic::Response::new(RaftMessage {
             payload,
             format_version: wire::stamp((self.active_write_version)()),
@@ -585,7 +581,7 @@ where
         let message = request.into_inner();
         let _version = wire::readable_version(message.format_version)
             .map_err(tonic::Status::invalid_argument)?;
-        let body: VoteRequest<TypeConfig> = postcard::from_bytes(&message.payload)
+        let body = decode_vote_request(&message.payload)
             .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
         let resp = self
             .raft
@@ -674,6 +670,38 @@ where
             format_version: wire::stamp((self.active_write_version)()),
         }))
     }
+}
+
+fn encode_append_reply(result: AppendResult<TypeConfig>) -> postcard::Result<Vec<u8>> {
+    postcard::to_stdvec(&AppendEntriesResponse::from(result))
+}
+
+fn decode_append_reply(
+    bytes: &[u8],
+    request: &AppendEntriesRequest<TypeConfig>,
+) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
+    let reply: AppendEntriesResponse<TypeConfig> =
+        postcard::from_bytes(bytes).map_err(|err| RPCError::Network(NetworkError::new(&err)))?;
+    // The legacy conversion requires a previous log ID when the peer reports a conflict.
+    if reply.is_conflict() && request.prev_log_id.is_none() {
+        return Err(RPCError::Network(NetworkError::from_string(
+            "append reply reported a conflict without a previous log ID",
+        )));
+    }
+    Ok(reply.into_append_result(request.prev_log_id, request.last_log_id()))
+}
+
+fn decode_vote_request(bytes: &[u8]) -> postcard::Result<VoteRequest<TypeConfig>> {
+    let ((vote, last_log_id), tail) =
+        postcard::take_from_bytes::<(VoteOf<TypeConfig>, Option<LogIdOf<TypeConfig>>)>(bytes)?;
+    let mut request = VoteRequest::new(vote, last_log_id);
+    // Older peers send either no third field or a boolean. Their `true` has no authorizing
+    // vote, so let openraft apply the usual leader lease check. New peers send an Option:
+    // its tag is the same byte as the old boolean, and old peers ignore the trailing vote.
+    if !matches!(tail, [] | [1]) {
+        request.leadership_transfer_from = postcard::from_bytes(tail)?;
+    }
+    Ok(request)
 }
 
 /// A snapshot reassembled from a peer's client-streaming RPC.
@@ -1403,6 +1431,140 @@ mod tests {
             .await
             .expect("absent format_version assembles as baseline");
         assert_eq!(assembled.data, b"x");
+    }
+
+    #[test]
+    fn vote_request_interoperates_with_old_peers() {
+        use openraft::testing::log_id;
+
+        // alpha.20 used two fields. alpha.33 added a trailing transfer flag.
+        type OldVote = (VoteOf<TypeConfig>, Option<LogIdOf<TypeConfig>>);
+        type OldTransferVote = (VoteOf<TypeConfig>, Option<LogIdOf<TypeConfig>>, bool);
+        let vote = Vote::new(3, 2);
+        let last_log_id = Some(log_id::<TypeConfig>(2, 1, 7));
+        let prefix = (vote, last_log_id);
+        let ordinary = VoteRequest::new(vote, last_log_id);
+
+        // The fields are term, node, committed, Some tag, log term, log node, and index.
+        let alpha20_vote = [3, 2, 0, 1, 2, 1, 7];
+        // alpha.33 appends true for a transfer, without the authorizing vote.
+        let alpha33_transfer = [3, 2, 0, 1, 2, 1, 7, 1];
+        assert_eq!(decode_vote_request(&alpha20_vote).unwrap(), ordinary);
+        assert_eq!(decode_vote_request(&alpha33_transfer).unwrap(), ordinary);
+
+        let old_bytes = postcard::to_stdvec(&prefix).unwrap();
+        assert_eq!(decode_vote_request(&old_bytes).unwrap(), ordinary);
+        for old_flag in [false, true] {
+            let old_bytes = postcard::to_stdvec(&(vote, last_log_id, old_flag)).unwrap();
+            assert_eq!(decode_vote_request(&old_bytes).unwrap(), ordinary);
+        }
+
+        let new_bytes = postcard::to_stdvec(&ordinary).unwrap();
+        assert_eq!(
+            new_bytes,
+            postcard::to_stdvec(&(vote, last_log_id, false)).unwrap()
+        );
+        assert_eq!(postcard::from_bytes::<OldVote>(&new_bytes).unwrap(), prefix);
+
+        let transfer = VoteRequest {
+            leadership_transfer_from: Some(Vote::new_committed(2, 1)),
+            ..ordinary
+        };
+        let new_bytes = postcard::to_stdvec(&transfer).unwrap();
+        assert_eq!(decode_vote_request(&new_bytes).unwrap(), transfer);
+        assert_eq!(postcard::from_bytes::<OldVote>(&new_bytes).unwrap(), prefix);
+        assert_eq!(
+            postcard::from_bytes::<OldTransferVote>(&new_bytes).unwrap(),
+            (vote, last_log_id, true)
+        );
+    }
+
+    #[test]
+    fn append_reply_interoperates_with_old_peers() {
+        use openraft::entry::RaftEntry;
+        use openraft::raft::{AppendError, ConflictHint};
+        use openraft::testing::log_id;
+        use openraft::type_config::alias::EntryOf;
+
+        // Keep the old outer enum layout for the bidirectional checks.
+        #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+        enum OldReply {
+            Success,
+            PartialSuccess(Option<LogIdOf<TypeConfig>>),
+            Conflict,
+            HigherVote(VoteOf<TypeConfig>),
+        }
+
+        let prev = log_id::<TypeConfig>(2, 1, 7);
+        let last = log_id::<TypeConfig>(2, 1, 8);
+        let request = AppendEntriesRequest {
+            vote: Vote::new_committed(2, 1),
+            prev_log_id: Some(prev),
+            entries: vec![EntryOf::<TypeConfig>::new_blank(last)],
+            leader_commit: None,
+        };
+        let higher = Vote::new(3, 2);
+        let conflict = AppendError::Conflict {
+            log_id: prev,
+            hint: None,
+        };
+        // The alpha.33 unit variants encode as their enum indices.
+        let alpha33_success = [0];
+        let alpha33_conflict = [2];
+        assert_eq!(
+            decode_append_reply(&alpha33_success, &request).unwrap(),
+            Ok(Some(last))
+        );
+        assert_eq!(
+            decode_append_reply(&alpha33_conflict, &request).unwrap(),
+            Err(AppendError::Conflict {
+                log_id: prev,
+                hint: None,
+            })
+        );
+
+        for (old, current) in [
+            (OldReply::Success, Ok(Some(last))),
+            (OldReply::PartialSuccess(Some(prev)), Ok(Some(prev))),
+            (OldReply::Conflict, Err(conflict)),
+            (
+                OldReply::HigherVote(higher),
+                Err(AppendError::HigherVote(higher)),
+            ),
+        ] {
+            let bytes = postcard::to_stdvec(&old).unwrap();
+            assert_eq!(decode_append_reply(&bytes, &request).unwrap(), current);
+        }
+
+        for (current, old) in [
+            (Ok(Some(last)), OldReply::Success),
+            (
+                Err(AppendError::Conflict {
+                    log_id: prev,
+                    hint: Some(ConflictHint::new(vec![prev])),
+                }),
+                OldReply::Conflict,
+            ),
+            (
+                Err(AppendError::HigherVote(higher)),
+                OldReply::HigherVote(higher),
+            ),
+        ] {
+            let bytes = encode_append_reply(current).unwrap();
+            assert_eq!(postcard::from_bytes::<OldReply>(&bytes).unwrap(), old);
+            assert_eq!(bytes, postcard::to_stdvec(&old).unwrap());
+        }
+
+        let empty = AppendEntriesRequest {
+            prev_log_id: None,
+            entries: vec![],
+            ..request
+        };
+        let conflict_bytes = postcard::to_stdvec(&OldReply::Conflict).unwrap();
+        assert!(matches!(
+            decode_append_reply(&conflict_bytes, &empty),
+            Err(RPCError::Network(_))
+        ));
     }
 
     // ---- Capabilities RPC ----

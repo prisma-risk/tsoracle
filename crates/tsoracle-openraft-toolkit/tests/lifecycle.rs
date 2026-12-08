@@ -66,6 +66,7 @@ fn join_is_a_callable_no_op() {
 fn _bootstrap_signature_compiles<C, SM>(raft: &openraft::Raft<C, SM>, mode: BootstrapMode<C>)
 where
     C: openraft::RaftTypeConfig,
+    C::Membership: From<BTreeMap<C::NodeId, C::Node>>,
     SM: openraft::storage::RaftStateMachine<C>,
 {
     let fut = async move { tsoracle_openraft_toolkit::bootstrap(raft, mode).await };
@@ -81,6 +82,7 @@ fn _change_membership_signature_compiles<C, SM>(
     voters: std::collections::BTreeSet<C::NodeId>,
 ) where
     C: openraft::RaftTypeConfig,
+    C::MembershipEdit: From<std::collections::BTreeSet<C::NodeId>>,
     SM: openraft::storage::RaftStateMachine<C>,
 {
     let fut =
@@ -95,6 +97,7 @@ fn _add_learner_signature_compiles<C, SM>(
     node: C::Node,
 ) where
     C: openraft::RaftTypeConfig,
+    C::MembershipEdit: openraft::membership::RaftMembershipEditOps<C::Membership>,
     SM: openraft::storage::RaftStateMachine<C>,
 {
     let fut = async move { tsoracle_openraft_toolkit::add_learner(raft, id, node, false).await };
@@ -123,10 +126,7 @@ async fn leadership_events_emits_initial_state_and_terminates_on_drop() {
     use openraft::type_config::TypeConfigExt;
     use tsoracle_openraft_toolkit::LeadershipState;
 
-    // Construct a `RaftMetrics<TestTypeConfig>` via the public `new_initial`
-    // constructor — `Default` isn't implemented on alpha.20's `RaftMetrics`.
-    // `new_initial` produces a Follower-state snapshot with `current_term = 0`
-    // and no current leader.
+    // A node with no membership starts as a learner in openraft 0.10.2.
     let metrics: RaftMetrics<TestTypeConfig> = RaftMetrics::new_initial(1u64);
 
     // Use the type config's own watch channel so the receiver matches the
@@ -140,14 +140,8 @@ async fn leadership_events_emits_initial_state_and_terminates_on_drop() {
     // Initial state emits unconditionally.
     let first = stream.next().await.expect("initial state emitted");
     assert!(
-        matches!(
-            first,
-            LeadershipState::Follower {
-                term: 0,
-                leader: None
-            }
-        ),
-        "expected initial Follower {{ term: 0, leader: None }}; got {first:?}",
+        matches!(first, LeadershipState::Learner),
+        "expected initial Learner; got {first:?}",
     );
 
     // Dropping the sender terminates the stream after any in-flight wait.
@@ -156,6 +150,12 @@ async fn leadership_events_emits_initial_state_and_terminates_on_drop() {
         stream.next().await.is_none(),
         "stream should terminate when sender drops"
     );
+}
+
+fn follower_metrics() -> openraft::RaftMetrics<TestTypeConfig> {
+    let mut metrics = openraft::RaftMetrics::new_initial(1);
+    metrics.state = openraft::ServerState::Follower;
+    metrics
 }
 
 #[tokio::test]
@@ -168,7 +168,7 @@ async fn leadership_events_dedups_repeated_class_until_transition() {
     use tsoracle_openraft_toolkit::LeadershipState;
 
     // Start in Follower.
-    let initial: RaftMetrics<TestTypeConfig> = RaftMetrics::new_initial(1u64);
+    let initial = follower_metrics();
     let (tx, rx) = <TestTypeConfig as TypeConfigExt>::watch_channel(initial);
 
     let mut stream = std::pin::pin!(tsoracle_openraft_toolkit::leadership_events_from_metrics::<
@@ -186,7 +186,7 @@ async fn leadership_events_dedups_repeated_class_until_transition() {
     // We schedule a Leader transition right after so the next stream poll has
     // something to surface, and confirm the in-between Follower update was not
     // emitted as its own item.
-    let mut next_follower: RaftMetrics<TestTypeConfig> = RaftMetrics::new_initial(1u64);
+    let mut next_follower = follower_metrics();
     next_follower.current_term = 1;
     tx.send(next_follower).unwrap();
 
@@ -245,10 +245,8 @@ async fn leadership_events_projects_candidate_learner_and_shutdown() {
 }
 
 // Drives `resolve_leader`'s populated-membership branch: when the metrics report
-// a `current_leader` that exists in `membership_config.nodes()`, the Follower
-// projection carries the resolved `(id, node)` pair. Without this, only the
-// `current_leader = None` path (covered by the initial-state test above) gets
-// exercised.
+// a `current_leader` that exists in membership, the Follower projection includes
+// the leader ID and node metadata.
 #[tokio::test]
 async fn leadership_events_resolves_follower_leader_when_in_membership() {
     use std::collections::{BTreeMap, BTreeSet};
@@ -256,7 +254,6 @@ async fn leadership_events_resolves_follower_leader_when_in_membership() {
 
     use futures::StreamExt;
     use openraft::Membership;
-    use openraft::RaftMetrics;
     use openraft::StoredMembership;
     use openraft::type_config::TypeConfigExt;
     use openraft::type_config::alias::StoredMembershipOf;
@@ -278,7 +275,7 @@ async fn leadership_events_resolves_follower_leader_when_in_membership() {
         Membership::new(vec![BTreeSet::from([1u64, 2])], nodes).unwrap();
     let stored: StoredMembershipOf<TestTypeConfig> = StoredMembership::new(None, membership);
 
-    let mut metrics: RaftMetrics<TestTypeConfig> = RaftMetrics::new_initial(1u64);
+    let mut metrics = follower_metrics();
     metrics.current_leader = Some(2);
     metrics.membership_config = Arc::new(stored);
 
@@ -384,12 +381,11 @@ async fn leadership_events_emits_leader_after_coalesced_term_change() {
 #[tokio::test]
 async fn leadership_events_suppresses_identical_projection() {
     use futures::StreamExt;
-    use openraft::RaftMetrics;
     use openraft::WatchSender;
     use openraft::type_config::TypeConfigExt;
     use tsoracle_openraft_toolkit::LeadershipState;
 
-    let initial: RaftMetrics<TestTypeConfig> = RaftMetrics::new_initial(1u64);
+    let initial = follower_metrics();
     let (tx, rx) = <TestTypeConfig as TypeConfigExt>::watch_channel(initial);
 
     let mut stream = std::pin::pin!(tsoracle_openraft_toolkit::leadership_events_from_metrics::<
@@ -411,7 +407,7 @@ async fn leadership_events_suppresses_identical_projection() {
     // Send an identical projection. Channel coalescing isn't the suppressor
     // here — only one send happens — so any emission would come from the
     // dedup logic letting an equal value through.
-    let identical: RaftMetrics<TestTypeConfig> = RaftMetrics::new_initial(1u64);
+    let identical = follower_metrics();
     tx.send(identical).unwrap();
     drop(tx);
 
@@ -424,11 +420,8 @@ async fn leadership_events_suppresses_identical_projection() {
     );
 }
 
-// Counterpart to the test above: when `current_leader` is set but the node id
-// isn't present in `membership_config.nodes()` (e.g. the leader was just
-// removed from the config), `resolve_leader` returns `None` and the Follower
-// projection carries `leader: None`. This exercises `find(...).map(...)`'s
-// no-match arm.
+// A removed leader can still appear in metrics. The Follower projection carries no
+// leader metadata if the membership no longer lists that node.
 #[tokio::test]
 async fn leadership_events_drops_follower_leader_when_not_in_membership() {
     use std::collections::{BTreeMap, BTreeSet};
@@ -436,7 +429,6 @@ async fn leadership_events_drops_follower_leader_when_not_in_membership() {
 
     use futures::StreamExt;
     use openraft::Membership;
-    use openraft::RaftMetrics;
     use openraft::StoredMembership;
     use openraft::type_config::TypeConfigExt;
     use openraft::type_config::alias::StoredMembershipOf;
@@ -452,7 +444,7 @@ async fn leadership_events_drops_follower_leader_when_not_in_membership() {
         Membership::new(vec![BTreeSet::from([1u64])], nodes).unwrap();
     let stored: StoredMembershipOf<TestTypeConfig> = StoredMembership::new(None, membership);
 
-    let mut metrics: RaftMetrics<TestTypeConfig> = RaftMetrics::new_initial(1u64);
+    let mut metrics = follower_metrics();
     // 99 is intentionally absent from the membership above.
     metrics.current_leader = Some(99);
     metrics.membership_config = Arc::new(stored);

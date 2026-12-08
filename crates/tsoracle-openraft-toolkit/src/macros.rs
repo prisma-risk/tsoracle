@@ -21,7 +21,7 @@
 //  limitations under the License.
 //
 
-//! Macros for declaring an openraft `RaftTypeConfig` with sensible defaults.
+//! Declare an openraft `RaftTypeConfig` with the default membership and payload types.
 //!
 //! Consumers supply only the slots that actually vary (`Node`, `AppData`,
 //! `AppDataResponse`, optionally `NodeId`/`Entry`/`AsyncRuntime`/`Responder`);
@@ -30,23 +30,8 @@
 //! `RaftTypeConfig`. The legacy `SnapshotData` slot is still accepted and
 //! ignored so existing macro invocations can migrate independently.
 //!
-//! # Why a direct trait impl instead of wrapping `openraft::declare_raft_types!`
-//!
-//! openraft 0.10.0-alpha.29's `declare_raft_types!` macro does not accept a
-//! `Responder<T> = ...` override — its `Responder<T>` slot has a `where` clause
-//! that the macro's `$type_id:ident = $type:ty` entry grammar can't express.
-//! The openraft test file (`raft/declare_raft_types_test.rs`) calls this out
-//! explicitly:
-//!
-//! ```text
-//! // Responder<T> is not supported by  declare_raft_types
-//! ```
-//!
-//! The openraft macro's hard-coded default is `ProgressResponder<Self, T>`.
-//! Defaulting to `OneshotResponder<Self, T>` instead therefore requires
-//! emitting an `impl RaftTypeConfig` block directly. That also gives the macro
-//! full control over `LeaderId`, `Vote`, `Entry`, `Batch`, and `ErrorSource`,
-//! so the produced impl is identical to a hand-written one.
+//! The macro emits the trait implementation directly to keep its defaults,
+//! including `OneshotResponder<Self, T>`, independent of the openraft macro.
 
 /// Declare a `RaftTypeConfig` with sensible defaults.
 ///
@@ -58,8 +43,7 @@
 ///
 /// Optional overrides:
 /// - `NodeId` (default `u64`)
-/// - `Entry` (default
-///   `openraft::Entry<<Self::LeaderId as openraft::vote::RaftLeaderId>::Committed, Self::D, Self::NodeId, Self::Node>`)
+/// - `Entry` (default `openraft::Entry<CommittedLeaderIdOf<Self>, Self::Payload>`)
 /// - `AsyncRuntime` (default `openraft::impls::TokioRuntime`)
 /// - `Responder` — accepts a **fully instantiated** `Responder<C, T>` type
 ///   where `C` and `T` are the GAT's in-scope `Self` and `T` (i.e. write the
@@ -74,6 +58,9 @@
 /// - `LeaderId = openraft::impls::leader_id_adv::LeaderId<Self::Term, Self::NodeId>`
 ///   (multi-leader-per-term)
 /// - `Vote = openraft::impls::Vote<Self::LeaderId>`
+/// - `Membership = openraft::impls::Membership<Self::NodeId, Self::Node>`
+/// - `MembershipEdit = openraft::impls::ChangeMembers<Self::NodeId, Self::Node>`
+/// - `Payload = openraft::impls::EntryPayload<Self::D, Self::Membership>`
 /// - `Batch<T> = openraft::impls::InlineBatch<T>`
 /// - `ErrorSource = openraft::impls::BoxedErrorSource`
 ///
@@ -113,6 +100,9 @@ macro_rules! declare_raft_types_ext {
             type Term         = u64;
             type LeaderId     = ::openraft::impls::leader_id_adv::LeaderId<Self::Term, Self::NodeId>;
             type Vote         = ::openraft::impls::Vote<Self::LeaderId>;
+            type Membership   = ::openraft::impls::Membership<Self::NodeId, Self::Node>;
+            type MembershipEdit = ::openraft::impls::ChangeMembers<Self::NodeId, Self::Node>;
+            type Payload      = ::openraft::impls::EntryPayload<Self::D, Self::Membership>;
             type Entry        = $crate::__first_or_default_entry!($( $entry, )?);
             type AsyncRuntime = $crate::__first_or_default_runtime!($( $runtime, )?);
             type Responder<T>
@@ -146,9 +136,7 @@ macro_rules! __first_or_default_entry {
     ()       => {
         ::openraft::Entry<
             <Self::LeaderId as ::openraft::vote::RaftLeaderId>::Committed,
-            Self::D,
-            Self::NodeId,
-            Self::Node,
+            Self::Payload,
         >
     };
 }

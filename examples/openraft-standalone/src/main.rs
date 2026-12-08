@@ -21,7 +21,7 @@
 //  limitations under the License.
 //
 
-//! 3-node openraft tsoracle cluster — thin demonstration of `tsoracle-standalone`.
+//! Run a three-node tsoracle cluster with `tsoracle-standalone` and openraft.
 //!
 //! Run one process per node. Pass `--bootstrap` + `--members` on exactly one
 //! node at first cluster init.
@@ -113,7 +113,7 @@ async fn main() -> Result<()> {
         admin_tls: None,
         allow_insecure_peer: false,
     });
-    let mut node = build(cfg).await?;
+    let mut node = build(cfg).await.context("start the openraft node")?;
     let drain = node.take_drain();
     let server = Server::builder()
         .consensus_driver(node.driver.clone())

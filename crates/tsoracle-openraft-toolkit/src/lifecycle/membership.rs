@@ -46,6 +46,7 @@
 use std::collections::BTreeSet;
 
 use openraft::error::{ClientWriteError, RaftError};
+use openraft::membership::RaftMembershipEditOps;
 use openraft::storage::RaftStateMachine;
 use openraft::{Raft, RaftTypeConfig};
 use thiserror::Error;
@@ -81,6 +82,7 @@ pub async fn change_membership<C, SM>(
 ) -> Result<(), MembershipError>
 where
     C: RaftTypeConfig,
+    C::MembershipEdit: From<BTreeSet<C::NodeId>>,
     SM: RaftStateMachine<C>,
 {
     match raft.change_membership(voters, retain).await {
@@ -113,6 +115,7 @@ pub async fn add_learner<C, SM>(
 ) -> Result<(), MembershipError>
 where
     C: RaftTypeConfig,
+    C::MembershipEdit: RaftMembershipEditOps<C::Membership>,
     SM: RaftStateMachine<C>,
 {
     match raft.add_learner(id, node, blocking).await {
@@ -212,6 +215,7 @@ pub async fn add_learner_gated<C, SM>(
 ) -> Result<(), GatedAdmissionError>
 where
     C: RaftTypeConfig,
+    C::MembershipEdit: RaftMembershipEditOps<C::Membership>,
     SM: RaftStateMachine<C>,
 {
     learner_meets_active_write_version(candidate_max_readable_version, active_write_version)?;

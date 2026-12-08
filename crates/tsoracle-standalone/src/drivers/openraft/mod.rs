@@ -21,12 +21,15 @@
 //  limitations under the License.
 //
 
+//! Build and run the standalone openraft driver and its peer service.
+
 mod handoff;
 pub(crate) mod network;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use openraft::error::RaftError;
 use openraft::{Config, Raft};
 use rocksdb::{ColumnFamilyDescriptor, DB, Options};
 use tokio_stream::wrappers::TcpListenerStream;
@@ -266,7 +269,10 @@ async fn build_openraft_inner(
         state_machine,
     )
     .await
-    .map_err(|e| StandaloneError::Bootstrap(Box::new(e)))?;
+    .map_err(|e| match e {
+        RaftError::APIError(config) => StandaloneError::Config(config.to_string()),
+        fatal @ RaftError::Fatal(_) => StandaloneError::Bootstrap(Box::new(fatal)),
+    })?;
 
     // Bind the peer listener BEFORE spawning, so bind failures surface here.
     // Tests can hand in a `TcpListener` they've held since `lease_port()` to

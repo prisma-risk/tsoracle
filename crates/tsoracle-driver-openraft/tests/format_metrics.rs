@@ -21,10 +21,9 @@
 //  limitations under the License.
 //
 
-//! Recorder-fake test for the format-migration metric catalog. Installs a
-//! `DebuggingRecorder` as the process-global recorder for this test binary
-//! and asserts each `tsoracle.schema.*` signal fires for an end-to-end
-//! activation scenario:
+//! Verify format-migration metrics with a process-wide `DebuggingRecorder`.
+//!
+//! The activation scenario checks these signals:
 //!
 //! - boot gauges (`active_write_version`, `min_readable_version`,
 //!   `max_readable_version`) on state-machine construction;
@@ -263,7 +262,7 @@ async fn drive_membership_subset_noop_apply() {
 
     fn entry(
         index: u64,
-        payload: EntryPayload<HighWaterCommand, u64, OpenraftPeer>,
+        payload: openraft::type_config::alias::EntryPayloadOf<TypeConfig>,
     ) -> EntryResponder<TypeConfig> {
         let e: EntryOf<TypeConfig> = match payload {
             EntryPayload::Blank => EntryOf::<TypeConfig>::new_blank(log_id(index)),

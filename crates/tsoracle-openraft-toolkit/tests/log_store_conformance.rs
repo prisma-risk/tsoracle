@@ -21,10 +21,7 @@
 //  limitations under the License.
 //
 
-#![cfg(feature = "rocksdb-log-store")]
-
-//! Drives openraft 0.10.0-alpha.29's bundled `Suite::test_all` against the
-//! rocksdb-backed [`RocksdbLogStore`].
+//! Run openraft's log storage conformance suite against [`RocksdbLogStore`].
 //!
 //! The bundled suite tests `RaftLogStorage` and `RaftStateMachine` together
 //! (some tests apply entries via the SM to set up scenarios for log queries),
@@ -34,6 +31,8 @@
 //! a `(last_applied, last_membership)` payload through `build_snapshot` /
 //! `install_snapshot`. It is intentionally not a real state machine — the
 //! goal is to exercise `RocksdbLogStore`, not the SM.
+
+#![cfg(feature = "rocksdb-log-store")]
 
 use std::io;
 use std::io::Cursor;
@@ -45,7 +44,6 @@ use futures::StreamExt;
 use openraft::RaftTypeConfig;
 use openraft::StorageError;
 use openraft::entry::RaftEntry;
-use openraft::entry::RaftPayload;
 use openraft::errors::ErrorSource;
 use openraft::storage::EntryResponder;
 use openraft::storage::RaftSnapshotBuilder;

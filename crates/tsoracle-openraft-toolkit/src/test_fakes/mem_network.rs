@@ -38,7 +38,7 @@ use openraft::error::{
 };
 use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, SnapshotResponse, TransferLeaderRequest,
+    AppendEntriesRequest, AppendResult, SnapshotResponse, TransferLeaderRequest,
     TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 use openraft::storage::RaftStateMachine;
@@ -54,7 +54,7 @@ trait RaftAdapter<C: RaftTypeConfig, SD: OptionalSend + 'static>: Send + Sync + 
     async fn append_entries(
         &self,
         req: AppendEntriesRequest<C>,
-    ) -> Result<AppendEntriesResponse<C>, RaftError<C>>;
+    ) -> Result<AppendResult<C>, RaftError<C>>;
 
     async fn vote(&self, req: VoteRequest<C>) -> Result<VoteResponse<C>, RaftError<C>>;
 
@@ -85,7 +85,7 @@ where
     async fn append_entries(
         &self,
         req: AppendEntriesRequest<C>,
-    ) -> Result<AppendEntriesResponse<C>, RaftError<C>> {
+    ) -> Result<AppendResult<C>, RaftError<C>> {
         self.raft.append_entries(req).await
     }
 
@@ -209,7 +209,7 @@ where
         &mut self,
         rpc: AppendEntriesRequest<C>,
         _option: RPCOption,
-    ) -> Result<AppendEntriesResponse<C>, RPCError<C>> {
+    ) -> Result<AppendResult<C>, RPCError<C>> {
         if !self.net.partitions.is_reachable(self.from, self.to) {
             return Err(RPCError::Network(NetworkError::from_string(format!(
                 "mem-network: partitioned {:?} -> {:?}",
