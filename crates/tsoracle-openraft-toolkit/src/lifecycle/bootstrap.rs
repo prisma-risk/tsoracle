@@ -101,6 +101,7 @@ pub async fn bootstrap<C, SM>(
 ) -> Result<(), BootstrapError>
 where
     C: RaftTypeConfig,
+    C::Membership: From<BTreeMap<C::NodeId, C::Node>>,
     SM: RaftStateMachine<C>,
 {
     match mode {

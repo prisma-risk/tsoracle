@@ -21,8 +21,7 @@
 //  limitations under the License.
 //
 
-//! The "existing" host service — a tiny in-memory KV — with TSO piggybacked
-//! onto the same openraft log.
+//! Share an openraft log between an in-memory key-value store and tsoracle.
 //!
 //! Envelope shape: `AppData = HostCommand::{Kv(KvOp), Tso(HighWaterCommand)}`.
 //! Apply path enforces TSO monotonicity (`max(prev, target)`) inside the host
@@ -36,7 +35,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::StreamExt;
 use openraft::async_runtime::watch::WatchReceiver;
-use openraft::error::{ClientWriteError, LinearizableReadError, RaftError};
+use openraft::error::{ClientWriteError, ForwardReason, LinearizableReadError, RaftError};
 use openraft::storage::{EntryResponder, RaftStateMachine, Snapshot};
 use openraft::type_config::alias::{
     LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, WatchReceiverOf,
@@ -418,22 +417,31 @@ impl OpenraftHighWaterHost for PiggybackHost {
                 .data
                 .tso
                 .expect("Tso apply branch always fills HostApplied.tso")),
-            // openraft refuses writes on a leader whose lease has not been confirmed by a quorum yet (just elected, or cut off), with a `ForwardToLeader` naming no leader. The node still leads, so no leadership event will follow: report it as retryable, or the server's fence would step down and never re-fence.
-            Err(RaftError::APIError(ClientWriteError::ForwardToLeader(forward)))
-                if forward.leader_id.is_none()
-                    && self.raft.metrics().borrow_watched().state
-                        == openraft::ServerState::Leader =>
-            {
-                Err(ConsensusError::TransientDriver(Box::new(RaftError::<
-                    HostTypeConfig,
-                    ClientWriteError<HostTypeConfig>,
-                >::APIError(
-                    ClientWriteError::ForwardToLeader(forward),
-                ))))
+            // Let a local leader retry pre-append refusals during lease recovery or transfer.
+            Err(RaftError::APIError(ClientWriteError::ForwardToLeader(forward))) => {
+                if matches!(
+                    forward.reason,
+                    ForwardReason::LeaseExpired | ForwardReason::LeadershipTransfer
+                ) && self.raft.metrics().borrow_watched().state == openraft::ServerState::Leader
+                {
+                    let error = RaftError::<HostTypeConfig, _>::APIError(
+                        ClientWriteError::ForwardToLeader(forward),
+                    );
+                    Err(ConsensusError::TransientDriver(Box::new(error)))
+                } else {
+                    Err(ConsensusError::NotLeader { observed: None })
+                }
             }
-            Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => {
-                Err(ConsensusError::NotLeader { observed: None })
+            // Advance applies a maximum, so a retry cannot move the bound back. If this
+            // node leads again, the fence can retry without waiting for another event.
+            Err(e @ RaftError::APIError(ClientWriteError::LogEntryDiscarded(_))) => {
+                if self.raft.metrics().borrow_watched().state == openraft::ServerState::Leader {
+                    Err(ConsensusError::TransientDriver(Box::new(e)))
+                } else {
+                    Err(ConsensusError::NotLeader { observed: None })
+                }
             }
+            Err(e @ RaftError::Fatal(_)) => Err(ConsensusError::PermanentDriver(Box::new(e))),
             Err(e) => Err(ConsensusError::TransientDriver(Box::new(e))),
         }
     }

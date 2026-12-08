@@ -21,13 +21,16 @@
 //  limitations under the License.
 //
 
+//! Test RocksDB log operations and isolation between log groups.
+
 #![cfg(feature = "rocksdb-log-store")]
 
 use std::sync::Arc;
 
 use openraft::entry::RaftEntry;
 use openraft::storage::{IOFlushed, RaftLogReader, RaftLogStorage};
-use openraft::{Entry, LogId, Vote};
+use openraft::type_config::alias::EntryOf;
+use openraft::{LogId, Vote};
 use rocksdb::{ColumnFamilyDescriptor, DB, Options};
 use tempfile::TempDir;
 use tsoracle_openraft_toolkit::{Flat, GroupPrefixed, KeySpace, MetaLabel, RocksdbLogStore};
@@ -312,14 +315,7 @@ async fn get_log_state_isolates_groups_in_shared_column_family() {
     // Group 4 has one entry at index 100.
     let mut store_g4: RocksdbLogStore<TestTypeConfig, GroupPrefixed> =
         RocksdbLogStore::open(Arc::clone(&db), LOG_CF, META_CF, GroupPrefixed::new(4)).unwrap();
-    let entry_g4: Entry<TestLeaderId, common::TestAppData, u64, common::TestPeer> =
-        Entry::new_blank(LogId::new(
-            TestLeaderId {
-                term: 1,
-                node_id: 1,
-            },
-            100,
-        ));
+    let entry_g4 = blank_entry_at(100);
     store_g4
         .append(std::iter::once(entry_g4), IOFlushed::noop())
         .await
@@ -348,8 +344,8 @@ async fn get_log_state_isolates_groups_in_shared_column_family() {
     );
 }
 
-fn blank_entry_at(index: u64) -> Entry<TestLeaderId, common::TestAppData, u64, common::TestPeer> {
-    Entry::new_blank(LogId::new(
+fn blank_entry_at(index: u64) -> EntryOf<TestTypeConfig> {
+    EntryOf::<TestTypeConfig>::new_blank(LogId::new(
         TestLeaderId {
             term: 1,
             node_id: 1,

@@ -1042,7 +1042,7 @@ mod tests {
 
     fn entry(
         index: u64,
-        payload: EntryPayload<HighWaterCommand, u64, crate::type_config::OpenraftPeer>,
+        payload: openraft::type_config::alias::EntryPayloadOf<TypeConfig>,
     ) -> EntryResponder<TypeConfig> {
         let e: EntryOf<TypeConfig> = match payload {
             EntryPayload::Blank => EntryOf::<TypeConfig>::new_blank(log_id(index)),
@@ -1055,7 +1055,7 @@ mod tests {
     async fn apply_one(
         sm: &mut HighWaterStateMachine,
         index: u64,
-        payload: EntryPayload<HighWaterCommand, u64, crate::type_config::OpenraftPeer>,
+        payload: openraft::type_config::alias::EntryPayloadOf<TypeConfig>,
     ) {
         sm.apply(stream::iter([Ok(entry(index, payload))]))
             .await

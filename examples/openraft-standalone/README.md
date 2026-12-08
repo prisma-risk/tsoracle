@@ -66,7 +66,9 @@ This example shows the **minimum** wiring to take `ConsensusDriver` end-to-end w
 
 Peer addresses live in replicated raft membership, not in per-process config. Each member carries three addresses: `addr`, the raft transport endpoint as a scheme-less `host:port`; `service_endpoint`, the tsoracle gRPC endpoint clients redirect to as a scheme-less `host:port` (the client applies `https://` under TLS, `http://` otherwise; an explicit `http://` is refused by a TLS client); and `admin_endpoint`, the membership-admin endpoint. Configure all of them with stable DNS names — run the cluster as a StatefulSet behind a headless Service so each pod has a durable name like `tso-0.tso.ns.svc.cluster.local`, never a raw pod IP. A pod that reschedules with a new IP keeps its name; the transport re-resolves it on the next dial (the pool evicts a failed channel), so no membership change is needed for an IP change. Production placement-driver/consensus stacks (Spanner, CockroachDB, FoundationDB) use this same stable-name model.
 
-This example's peer RPCs are unframed postcard, and widening the membership node bumped the toolkit `SCHEMA_VERSION`, so this build requires a **fresh cluster**: a rolling/mixed-version upgrade across the change is unsupported.
+If your cluster runs a release from before membership-driven peer addressing, start a **fresh cluster**. This example's peer RPCs use unframed postcard, and the wider membership node increased the toolkit's `SCHEMA_VERSION`. A rolling or mixed-version upgrade across that change is unsupported.
+
+The openraft 0.10.2 upgrade keeps the legacy append reply format. During a mixed-version upgrade, a 0.10.2 voter treats an older peer's transfer vote as an ordinary vote because the request has no authorizing leader vote. A transfer from an older peer can therefore wait for the leader lease to expire. The tsoracle format activation rules still apply to changes to stored data.
 
 ## Cleaning up
 

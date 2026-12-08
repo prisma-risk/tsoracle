@@ -37,7 +37,7 @@ use openraft::RaftMetrics;
 use openraft::ReadPolicy;
 use openraft::ServerState;
 use openraft::async_runtime::watch::WatchReceiver;
-use openraft::error::{ClientWriteError, LinearizableReadError, RaftError};
+use openraft::error::{ClientWriteError, ForwardReason, LinearizableReadError, RaftError};
 use openraft::type_config::alias::WatchReceiverOf;
 use tsoracle_consensus::ConsensusError;
 
@@ -371,7 +371,11 @@ impl OpenraftHighWaterHost for StandaloneHost {
             .await
         {
             Ok(resp) => Ok(resp.data.value),
-            Err(e) => Err(classify_client_write_error(e, self.is_local_leader())),
+            Err(e) => Err(classify_client_write_error(
+                e,
+                self.is_local_leader(),
+                DiscardPolicy::RetryHighWater,
+            )),
         }
     }
 
@@ -404,7 +408,11 @@ impl OpenraftHighWaterHost for StandaloneHost {
                     format!("unexpected ApplyOutcome for AdvanceDense: {other:?}").into(),
                 )),
             },
-            Err(e) => Err(classify_client_write_error(e, self.is_local_leader())),
+            Err(e) => Err(classify_client_write_error(
+                e,
+                self.is_local_leader(),
+                DiscardPolicy::ReportUncertain,
+            )),
         }
     }
 
@@ -436,7 +444,11 @@ impl OpenraftHighWaterHost for StandaloneHost {
                     format!("unexpected ApplyOutcome for AdvanceDenseBatch: {other:?}").into(),
                 )),
             },
-            Err(e) => Err(classify_client_write_error(e, self.is_local_leader())),
+            Err(e) => Err(classify_client_write_error(
+                e,
+                self.is_local_leader(),
+                DiscardPolicy::ReportUncertain,
+            )),
         }
     }
 
@@ -475,7 +487,11 @@ impl OpenraftHighWaterHost for StandaloneHost {
             .await
         {
             Ok(resp) => classify_set_leases_outcome(resp.data.outcome),
-            Err(e) => Err(classify_client_write_error(e, self.is_local_leader())),
+            Err(e) => Err(classify_client_write_error(
+                e,
+                self.is_local_leader(),
+                DiscardPolicy::ReportUncertain,
+            )),
         }
     }
 }
@@ -515,22 +531,45 @@ fn classify_read_error(
     }
 }
 
-/// Classify a failed `client_write`. `local_is_leader` is this node's own view from its raft metrics, read after the write failed.
+enum DiscardPolicy {
+    RetryHighWater,
+    ReportUncertain,
+}
+
+/// Classify a failed `client_write` using the latest local leadership state.
 ///
-/// A leader refuses writes until a quorum has acknowledged one of its RPCs within the leader lease, and says so with a `ForwardToLeader` that names no leader. A freshly elected leader in a multi-node cluster hits this until its first heartbeat round completes, and a leader cut off from its quorum hits it once the lease runs out. Neither is a leadership change: the node's metrics still say it leads, so no new leadership event will arrive. Reporting `NotLeader` would make the server's fence step down and wait for an event that never comes, leaving a healthy leader not serving. The refusal is therefore transient, and a real loss of leadership still reaches the server through the leadership stream.
+/// A leader can recover its lease or finish a transfer without a new leadership event.
+/// If the fence steps down on such a refusal, it can wait for an event that never comes.
 fn classify_client_write_error(
     err: RaftError<TypeConfig, ClientWriteError<TypeConfig>>,
     local_is_leader: bool,
+    discard_policy: DiscardPolicy,
 ) -> ConsensusError {
     match err {
         RaftError::APIError(ClientWriteError::ForwardToLeader(ref forward))
-            if forward.leader_id.is_none() && local_is_leader =>
+            if local_is_leader
+                && matches!(
+                    forward.reason,
+                    ForwardReason::LeaseExpired | ForwardReason::LeadershipTransfer
+                ) =>
         {
+            // These refusals occur before append, so a retry is safe for any command.
             ConsensusError::TransientDriver(Box::new(err))
         }
         RaftError::APIError(ClientWriteError::ForwardToLeader(_)) => {
             ConsensusError::NotLeader { observed: None }
         }
+        // A discarded proposal can still have committed. Advance applies a maximum, so a
+        // retry cannot move the bound back. If this node leads again, retry without waiting
+        // for an event that already arrived. A dense retry can spend a block twice. A lease
+        // write also keeps its uncertain outcome.
+        RaftError::APIError(ClientWriteError::LogEntryDiscarded(_)) => match discard_policy {
+            DiscardPolicy::RetryHighWater if local_is_leader => {
+                ConsensusError::TransientDriver(Box::new(err))
+            }
+            DiscardPolicy::RetryHighWater => ConsensusError::NotLeader { observed: None },
+            DiscardPolicy::ReportUncertain => ConsensusError::PermanentDriver(Box::new(err)),
+        },
         RaftError::Fatal(_) => ConsensusError::PermanentDriver(Box::new(err)),
         _ => ConsensusError::TransientDriver(Box::new(err)),
     }
@@ -545,6 +584,7 @@ mod tests {
     };
 
     use super::*;
+    use DiscardPolicy::{ReportUncertain, RetryHighWater};
 
     #[test]
     fn fatal_read_error_classifies_as_permanent_driver() {
@@ -560,7 +600,7 @@ mod tests {
     fn fatal_client_write_error_classifies_as_permanent_driver() {
         let err = RaftError::<TypeConfig, ClientWriteError<TypeConfig>>::Fatal(Fatal::Stopped);
         assert!(matches!(
-            classify_client_write_error(err, true),
+            classify_client_write_error(err, true, RetryHighWater),
             ConsensusError::PermanentDriver(_)
         ));
     }
@@ -598,19 +638,20 @@ mod tests {
             )),
         );
         assert!(matches!(
-            classify_client_write_error(err, true),
+            classify_client_write_error(err, true, ReportUncertain),
             ConsensusError::TransientDriver(_)
         ));
     }
 
     #[test]
-    fn leaderless_forward_on_a_local_leader_is_transient() {
-        // The leader-lease refusal: this node still leads, so no leadership event will follow and the server must retry rather than step down.
+    fn expired_lease_on_a_local_leader_is_transient() {
         let err = RaftError::<TypeConfig, ClientWriteError<TypeConfig>>::APIError(
-            ClientWriteError::ForwardToLeader(ForwardToLeader::empty()),
+            ClientWriteError::ForwardToLeader(
+                ForwardToLeader::empty().with_reason(ForwardReason::LeaseExpired),
+            ),
         );
         assert!(matches!(
-            classify_client_write_error(err, true),
+            classify_client_write_error(err, true, RetryHighWater),
             ConsensusError::TransientDriver(_)
         ));
     }
@@ -621,23 +662,104 @@ mod tests {
             ClientWriteError::ForwardToLeader(ForwardToLeader::empty()),
         );
         assert!(matches!(
-            classify_client_write_error(err, false),
+            classify_client_write_error(err, false, RetryHighWater),
+            ConsensusError::NotLeader { observed: None }
+        ));
+    }
+
+    #[test]
+    fn lease_expired_on_a_non_leader_is_not_leader() {
+        let forward = ForwardToLeader::empty().with_reason(ForwardReason::LeaseExpired);
+        let err = RaftError::APIError(ClientWriteError::ForwardToLeader(forward));
+        assert!(matches!(
+            classify_client_write_error(err, false, RetryHighWater),
+            ConsensusError::NotLeader { observed: None }
+        ));
+    }
+
+    #[test]
+    fn transfer_refusal_on_a_non_leader_is_not_leader() {
+        let forward = ForwardToLeader::new(2, Default::default())
+            .with_reason(ForwardReason::LeadershipTransfer);
+        let err = RaftError::APIError(ClientWriteError::ForwardToLeader(forward));
+        assert!(matches!(
+            classify_client_write_error(err, false, RetryHighWater),
+            ConsensusError::NotLeader { observed: None }
+        ));
+    }
+
+    #[test]
+    fn not_leader_reason_on_a_local_leader_is_not_leader() {
+        let forward = ForwardToLeader::empty().with_reason(ForwardReason::NotLeader);
+        let err = RaftError::APIError(ClientWriteError::ForwardToLeader(forward));
+        assert!(matches!(
+            classify_client_write_error(err, true, RetryHighWater),
             ConsensusError::NotLeader { observed: None }
         ));
     }
 
     #[test]
     fn forward_to_a_named_leader_is_not_leader_even_on_a_local_leader() {
-        // A leader transferring leadership forwards to the named target; that is a real hand-off.
         let mut forward = ForwardToLeader::<TypeConfig>::empty();
         forward.leader_id = Some(2);
         let err = RaftError::<TypeConfig, ClientWriteError<TypeConfig>>::APIError(
             ClientWriteError::ForwardToLeader(forward),
         );
         assert!(matches!(
-            classify_client_write_error(err, true),
+            classify_client_write_error(err, true, RetryHighWater),
             ConsensusError::NotLeader { observed: None }
         ));
+    }
+
+    #[test]
+    fn transfer_refusal_on_a_local_leader_is_transient() {
+        let forward = ForwardToLeader::new(2, Default::default())
+            .with_reason(ForwardReason::LeadershipTransfer);
+        let err = RaftError::APIError(ClientWriteError::ForwardToLeader(forward));
+        assert!(matches!(
+            classify_client_write_error(err, true, RetryHighWater),
+            ConsensusError::TransientDriver(_)
+        ));
+    }
+
+    #[test]
+    fn discarded_high_water_write_on_a_non_leader_is_not_leader() {
+        let err = discarded_write_error();
+        assert!(matches!(
+            classify_client_write_error(err, false, RetryHighWater),
+            ConsensusError::NotLeader { observed: None }
+        ));
+    }
+
+    #[test]
+    fn discarded_high_water_write_on_a_local_leader_is_transient() {
+        let err = discarded_write_error();
+        assert!(matches!(
+            classify_client_write_error(err, true, RetryHighWater),
+            ConsensusError::TransientDriver(_)
+        ));
+    }
+
+    #[test]
+    fn discarded_dense_or_lease_write_preserves_uncertain_outcome() {
+        for local_is_leader in [false, true] {
+            let err = discarded_write_error();
+            let classified = classify_client_write_error(err, local_is_leader, ReportUncertain);
+            let ConsensusError::PermanentDriver(source) = classified else {
+                panic!("a discarded proposal has an uncertain outcome: {classified:?}");
+            };
+            assert!(matches!(
+                source.downcast_ref::<RaftError<TypeConfig, ClientWriteError<TypeConfig>>>(),
+                Some(RaftError::APIError(ClientWriteError::LogEntryDiscarded(_)))
+            ));
+        }
+    }
+
+    fn discarded_write_error() -> RaftError<TypeConfig, ClientWriteError<TypeConfig>> {
+        RaftError::APIError(ClientWriteError::LogEntryDiscarded(ForwardToLeader::new(
+            2,
+            Default::default(),
+        )))
     }
 
     #[tokio::test]

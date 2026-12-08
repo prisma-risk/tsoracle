@@ -164,11 +164,7 @@ fn project_state<C: RaftTypeConfig>(m: &RaftMetrics<C>) -> LeadershipState<C> {
 }
 
 fn resolve_leader<C: RaftTypeConfig>(m: &RaftMetrics<C>) -> Option<(C::NodeId, C::Node)> {
-    let leader_id = m.current_leader.clone()?;
-    // `membership_config` is `Arc<StoredMembership<...>>`; `nodes()` yields
-    // `(&NodeId, &Node)`.
-    m.membership_config
-        .nodes()
-        .find(|(id, _)| *id == &leader_id)
-        .map(|(id, node)| (id.clone(), node.clone()))
+    let leader_id = m.current_leader.as_ref()?;
+    let node = m.membership_config.get_node(leader_id)?;
+    Some((leader_id.clone(), node.clone()))
 }

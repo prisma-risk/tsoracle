@@ -14,7 +14,7 @@ default  = ["file", "openraft", "paxos"]
 file     = ["dep:tsoracle-driver-file"]
 openraft = [
     "dep:tsoracle-driver-openraft", "dep:tsoracle-openraft-toolkit",
-    "dep:openraft", "dep:rocksdb", "dep:tonic", "dep:tonic-prost",
+    "dep:openraft", "dep:openraft-legacy", "dep:rocksdb", "dep:tonic", "dep:tonic-prost",
     "dep:prost", "dep:postcard", "dep:tokio-stream", "dep:futures",
     "tonic/tls-aws-lc",
 ]
@@ -49,6 +49,7 @@ tsoracle-driver-file = { path = "../tsoracle-driver-file", version = "2.3.0", op
 tsoracle-driver-openraft = { path = "../tsoracle-driver-openraft", version = "2.4.1", optional = true }
 tsoracle-openraft-toolkit = { path = "../tsoracle-openraft-toolkit", version = "1.4.0", features = ["rocksdb-log-store"], optional = true }
 openraft     = { workspace = true, optional = true }
+openraft-legacy = { workspace = true, optional = true }
 # `net` is required for tokio_stream::wrappers::TcpListenerStream, used by both
 # HA drivers' bind-before-spawn peer servers (build_openraft / build_paxos).
 tokio-stream = { workspace = true, optional = true, features = ["net"] }
@@ -73,6 +74,7 @@ tonic-prost-build = { workspace = true }
 
 [dev-dependencies]
 rcgen    = { workspace = true }
+serde    = { workspace = true }
 tempfile = { workspace = true }
 tokio    = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 

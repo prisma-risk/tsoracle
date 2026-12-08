@@ -21,13 +21,16 @@
 //  limitations under the License.
 //
 
+//! Verify the behavior of the RocksDB log store when an I/O failpoint fires.
+
 #![cfg(feature = "failpoints")]
 
 use std::sync::Arc;
 
+use openraft::LogId;
 use openraft::entry::RaftEntry;
 use openraft::storage::{IOFlushed, RaftLogStorage};
-use openraft::{Entry, LogId};
+use openraft::type_config::alias::EntryOf;
 use rocksdb::{ColumnFamilyDescriptor, DB, Options};
 use tempfile::TempDir;
 use tsoracle_openraft_toolkit::{Flat, RocksdbLogStore};
@@ -65,8 +68,8 @@ fn log_id_at(index: u64) -> LogId<TestLeaderId> {
     )
 }
 
-fn blank_entry_at(index: u64) -> Entry<TestLeaderId, common::TestAppData, u64, common::TestPeer> {
-    Entry::new_blank(log_id_at(index))
+fn blank_entry_at(index: u64) -> EntryOf<TestTypeConfig> {
+    EntryOf::<TestTypeConfig>::new_blank(log_id_at(index))
 }
 
 /// `tsoracle_openraft_toolkit::log_store::before_write_batch` fires immediately before

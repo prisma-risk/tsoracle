@@ -65,9 +65,7 @@ declare_raft_types_ext! {
         Node            = TestPeer,
         Entry           = openraft::Entry<
             <Self::LeaderId as openraft::vote::RaftLeaderId>::Committed,
-            Self::D,
-            Self::NodeId,
-            Self::Node,
+            Self::Payload,
         >,
         AppData         = TestAppData,
         AppDataResponse = TestAppliedState,

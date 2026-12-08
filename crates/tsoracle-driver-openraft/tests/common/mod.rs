@@ -41,7 +41,7 @@ use openraft::Raft;
 use openraft::error::{NetworkError, RPCError, ReplicationClosed, StreamingError};
 use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, SnapshotResponse, VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
 };
 use openraft::type_config::alias::{SnapshotOf, VoteOf};
 use rocksdb::{ColumnFamilyDescriptor, DB, Options};
@@ -126,7 +126,7 @@ impl RaftNetworkV2<TypeConfig> for UnreachablePeer {
         &mut self,
         _rpc: AppendEntriesRequest<TypeConfig>,
         _option: RPCOption,
-    ) -> Result<AppendEntriesResponse<TypeConfig>, RPCError<TypeConfig>> {
+    ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
         Err(RPCError::Network(NetworkError::from_string(format!(
             "unreachable network: append_entries to node {} in single-node test",
             self.target
