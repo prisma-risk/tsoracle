@@ -4,6 +4,12 @@ All notable changes to this crate are documented in this file. The format is bas
 
 ## [Unreleased]
 
+## [2.4.1](https://github.com/prisma-risk/tsoracle/compare/tsoracle-v2.4.0...tsoracle-v2.4.1) - 2026-12-08
+
+### Other
+
+- updated the following local packages: tsoracle-standalone
+
 ## [2.4.0](https://github.com/prisma-risk/tsoracle/compare/tsoracle-v2.3.7...tsoracle-v2.4.0) - 2026-10-31
 
 ### Added

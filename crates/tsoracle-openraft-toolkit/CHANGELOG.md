@@ -4,6 +4,12 @@ All notable changes to this crate are documented in this file. The format is bas
 
 ## [Unreleased]
 
+## [2.0.0](https://github.com/prisma-risk/tsoracle/compare/tsoracle-openraft-toolkit-v1.4.0...tsoracle-openraft-toolkit-v2.0.0) - 2026-12-08
+
+### Fixed
+
+- *(openraft)* [**breaking**] upgrade to openraft 0.10.2 and recover discarded advances ([#764](https://github.com/prisma-risk/tsoracle/pull/764))
+
 ## [1.4.0](https://github.com/prisma-risk/tsoracle/compare/tsoracle-openraft-toolkit-v1.3.0...tsoracle-openraft-toolkit-v1.4.0) - 2026-09-14
 
 ### Added

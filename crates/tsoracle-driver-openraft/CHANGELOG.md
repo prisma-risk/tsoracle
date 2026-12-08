@@ -4,6 +4,16 @@ All notable changes to this crate are documented in this file. The format is bas
 
 ## [Unreleased]
 
+## [3.0.0](https://github.com/prisma-risk/tsoracle/compare/tsoracle-driver-openraft-v2.4.1...tsoracle-driver-openraft-v3.0.0) - 2026-12-08
+
+### Fixed
+
+- *(openraft)* [**breaking**] upgrade to openraft 0.10.2 and recover discarded advances ([#764](https://github.com/prisma-risk/tsoracle/pull/764))
+
+### Other
+
+- *(toolchain)* build with Rust 1.100.0 ([#757](https://github.com/prisma-risk/tsoracle/pull/757))
+
 ## [2.4.1](https://github.com/prisma-risk/tsoracle/compare/tsoracle-driver-openraft-v2.4.0...tsoracle-driver-openraft-v2.4.1) - 2026-10-01
 
 ### Other
