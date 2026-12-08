@@ -238,6 +238,13 @@ Releases run on [release-plz](https://release-plz.dev/). Each crate is versioned
 2. The `release-plz PR` workflow opens (or updates) a "Release PR" with the version bump and per-crate `CHANGELOG.md` diffs.
 3. Reviewing and merging that PR triggers the `release-plz release` job: it tags each crate (e.g. `tsoracle-core-v0.2.0`) and runs `cargo publish` in dependency order. A GitHub Release is created per tag.
 
+If the `release` job stops part way, some crates have a tag and others do not. To finish the publish, run the `release-plz` workflow from the Actions tab with the `job` input set to `release`. It publishes only the crates whose version is not on crates.io yet.
+
+- Run the dispatch before other changes merge to `main`. The job publishes from the `main` HEAD, not from the Release PR commit.
+- The dispatch gives provenance only to the crates that it publishes. The crates that the stopped run published have no provenance assets.
+
+The release jobs set `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow`, so the 7-day minimum publish age in [`.cargo/config.toml`](.cargo/config.toml) does not block a crate that depends on a workspace crate from the same release. The override also applies to third-party crates. Most third-party versions come from `Cargo.lock`, but the crates.io copy of a workspace crate can need a version that `Cargo.lock` does not have. Before each publish, [`scripts/check-release-locks.py`](scripts/check-release-locks.py) packages the crates that are not on crates.io yet, as `cargo publish` resolves them. It fails if a packaged `Cargo.lock` adds a third-party version that is younger than the minimum publish age, and prints the older ones as a notice.
+
 > **Adding public API to a library crate (e.g. `tsoracle-proto`) must use `feat:` or `fix:`, never `refactor:`.** The API surface is user-visible to *dependent crates* even when the gRPC wire contract (the `v1` proto package) is unchanged — a new `pub` item, re-export, or function is not a behavior-preserving refactor. Use the accurate prefix so release notes and semantic-version intent describe the published API change correctly. Keep the proto package version (`tsoracle.v1`) and the crate version (`tsoracle-proto` on crates.io) distinct in your head — the former is the wire contract, the latter is the Rust packaging semver that dependents compile against.
 
 ### Before the first publish (one-time bootstrap)
