@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0](https://github.com/prisma-risk/tsoracle/compare/tsoracle-standalone-v1.5.2...tsoracle-standalone-v2.0.0) - 2026-12-08
+
+### Fixed
+
+- *(openraft)* [**breaking**] upgrade to openraft 0.10.2 and recover discarded advances ([#764](https://github.com/prisma-risk/tsoracle/pull/764))
+
 ## [1.5.2](https://github.com/prisma-risk/tsoracle/compare/tsoracle-standalone-v1.5.1...tsoracle-standalone-v1.5.2) - 2026-10-31
 
 ### Other
