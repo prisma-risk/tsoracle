@@ -2,16 +2,29 @@ name: release-plz
 
 # Split triggers, each event drives exactly one job (see the `if:` guards below):
 #   - workflow_dispatch (manual, Actions tab "Run workflow") fires ONLY the
-#     `release-pr` job. This is deliberate: the Release PR is opened/updated on
+#     `release-pr` job by default. This is deliberate: the Release PR is opened/updated on
 #     demand instead of on every push, so we don't churn a Release PR on each
 #     commit to main. Cut a release by manually dispatching this workflow.
+#     With the `job` input set to `release`, a dispatch runs ONLY the `release` job. Use it to
+#     finish a publish that stopped part way. The job publishes only the crates whose version
+#     is not on crates.io yet, from the main HEAD. Run it before other changes merge to main.
+#     It gives no provenance to the crates that the stopped run published.
 #   - push to main fires ONLY the `release` job. Merging the Release PR is itself
 #     a push to main, so the merge still auto-tags + cargo-publishes the bumped
 #     crates — publish-on-merge is unchanged.
 on:
-  # Manual trigger (Actions tab → "Run workflow") — drives `release-pr` only,
+  # Manual trigger (Actions tab → "Run workflow") — drives `release-pr` by default,
   # so the Release PR is opened/updated on demand instead of on every commit.
+  # With `job: release`, it drives `release` only.
   workflow_dispatch:
+    inputs:
+      job:
+        description: "The job to run: release-pr opens or updates the Release PR; release publishes the crates that are not on crates.io yet."
+        type: choice
+        options:
+          - release-pr
+          - release
+        default: release-pr
   # Push to main — drives `release` only; a Release PR merge is a push to main,
   # so publish-on-merge still happens automatically. Path-gated to CHANGELOG.md
   # changes: release-plz owns those files (changelog_update = true) and rewrites
@@ -40,9 +53,12 @@ jobs:
   # runs on release PR merges, and harmlessly no-ops on the rare non-release
   # CHANGELOG edit.
   release:
-    # Publish only on push to main (i.e. a merged Release PR), never on manual
-    # dispatch — `release-pr` owns the manual path.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Publish on push to main (i.e. a merged Release PR), or on a manual dispatch with
+    # `job: release` to finish a publish that stopped part way.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && inputs.job == 'release'))
     name: release-plz release
     runs-on: ubuntu-latest
     environment: crates-io
@@ -113,6 +129,10 @@ jobs:
           # agnostic and round-trips for tags. (gitsign upstream is migrating
           # its default to offline for this reason.)
           git config --global gitsign.rekorMode offline
+      # The release step below sets a publish-age override. This check stops the job if the
+      # override would let a young third-party version into a packaged Cargo.lock.
+      - name: check that the publish-age override lets in no young third-party version
+        run: python3 scripts/check-release-locks.py
       - uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b  # v0.5
         id: release-plz
         with:
@@ -120,6 +140,18 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          # `.cargo/config.toml` sets a 7-day minimum publish age. Without this override,
+          # `cargo publish` refuses a crate that depends on a workspace crate that this run
+          # published a moment ago. `cargo package` keeps each version that the workspace
+          # Cargo.lock already has, and Cargo.lock gets its third-party versions under the
+          # 7-day rule in ordinary PRs. A third-party crate gets a new resolve when the
+          # crates.io copy of a workspace crate needs a version that the workspace Cargo.lock
+          # does not have. The check step above fails the job if such a version is younger
+          # than the 7-day rule allows.
+          #
+          # Accepted risk: the action also installs release-plz with this env. If the prebuilt
+          # download fails, cargo-binstall compiles release-plz with no age floor.
+          CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE: allow
 
   # When the `release` job above publishes one or more crates, fan out to
   # build per-crate SLSA provenance attestations and attach them (plus the
@@ -162,6 +194,9 @@ jobs:
           # the `${{ }}` expression into the shell body — prevents script
           # injection via crafted package metadata.
           RELEASES_JSON: ${{ needs.release.outputs.releases }}
+          # The same publish-age override as the `release` step, for the same reason:
+          # `cargo package` below resolves the workspace crates that the release just published.
+          CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE: allow
         run: |
           set -euo pipefail
           # Collect workspace member names once for the crate-exists assertion.
@@ -290,9 +325,11 @@ jobs:
   # Opens or updates the release PR. The PR contains the version bumps +
   # CHANGELOG diffs; merging it triggers the `release` job above on the next
   # push. Manual only: runs on workflow_dispatch so the Release PR is cut on
-  # demand rather than on every push to main.
+  # demand rather than on every push to main. A dispatch with `job: release` skips it.
   release-pr:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      inputs.job != 'release'
     name: release-plz PR
     runs-on: ubuntu-latest
     permissions:

@@ -7,6 +7,12 @@
 #   CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update -p <crate> --precise <version>
 # The override also lets in new transitive dependencies of that crate, so read the Cargo.lock diff.
 #
+# `.github/workflows/release-plz.yml` sets the override for `cargo publish` and for the `cargo
+# package` step of the provenance job. A crate that depends on a workspace crate from the same
+# release can then publish at once. The override also applies to third-party crates. Before each
+# publish, `scripts/check-release-locks.py` fails if a packaged Cargo.lock adds a third-party
+# version that is younger than this age.
+#
 # A full `cargo update` resolves every package again. It can move a locked crate back to an older
 # version that is past the age, so use `cargo update -p <crate>` for a narrow update.
 [registry]
