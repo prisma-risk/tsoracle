@@ -90,7 +90,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - name: system deps
         timeout-minutes: 5
-        uses: awalsh128/cache-apt-pkgs-action@009d70260b0f2e115cfa77447f8bd04c8e797064  # v2.0.0
+        uses: awalsh128/cache-apt-pkgs-action@9b0ebd2696a96af6cadc7d8863f1facc97353a82  # v2.0.4
         with:
           packages: protobuf-compiler clang libclang-dev
           version: 1
@@ -133,7 +133,7 @@ jobs:
       # override would let a young third-party version into a packaged Cargo.lock.
       - name: check that the publish-age override lets in no young third-party version
         run: python3 scripts/check-release-locks.py
-      - uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b  # v0.5
+      - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b  # v0.5
         id: release-plz
         with:
           command: release
@@ -183,7 +183,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - name: system deps
         timeout-minutes: 5
-        uses: awalsh128/cache-apt-pkgs-action@009d70260b0f2e115cfa77447f8bd04c8e797064  # v2.0.0
+        uses: awalsh128/cache-apt-pkgs-action@9b0ebd2696a96af6cadc7d8863f1facc97353a82  # v2.0.4
         with:
           packages: protobuf-compiler clang libclang-dev
           version: 1
@@ -354,11 +354,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - name: system deps
         timeout-minutes: 5
-        uses: awalsh128/cache-apt-pkgs-action@009d70260b0f2e115cfa77447f8bd04c8e797064  # v2.0.0
+        uses: awalsh128/cache-apt-pkgs-action@9b0ebd2696a96af6cadc7d8863f1facc97353a82  # v2.0.4
         with:
           packages: protobuf-compiler clang libclang-dev
           version: 1
-      - uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b  # v0.5
+      - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b  # v0.5
         id: release-plz
         with:
           command: release-pr
