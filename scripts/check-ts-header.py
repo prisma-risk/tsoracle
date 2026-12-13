@@ -45,9 +45,9 @@ HEADER_PATH = Path(__file__).resolve().parent / "header.txt"
 
 # Substring used to recognize an *existing* (possibly stale) tsoracle header
 # in the leading comment block so --fix can replace it cleanly instead of
-# stacking a fresh header on top of an old one. "Prisma Risk" appears in the
-# canonical header and is unlikely to occur in unrelated leading comments.
-EXISTING_HEADER_SIGNATURE = "Prisma Risk"
+# stacking a fresh header on top of an old one. Recognize both the current
+# and legacy holders.
+EXISTING_HEADER_SIGNATURE = ("Prisma Risk", "PrismaRisk Inc.")
 
 
 @lru_cache(maxsize=1)
@@ -112,7 +112,8 @@ def find_existing_header_span(text: str) -> tuple[int, int] | None:
         end += 1
     if end == 0:
         return None
-    if EXISTING_HEADER_SIGNATURE not in "".join(lines[:end]):
+    leading_comment = "".join(lines[:end])
+    if not any(signature in leading_comment for signature in EXISTING_HEADER_SIGNATURE):
         return None
     while end < len(lines) and lines[end].strip() == "":
         end += 1
