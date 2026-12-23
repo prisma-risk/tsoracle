@@ -59,6 +59,10 @@ fn not_compiled_in(driver: &str) -> anyhow::Error {
     )
 }
 
+/// The refusal of `serve paxos`. It names no other driver as a replacement: openraft on the same
+/// cluster starts with no record of the timestamps that the paxos cluster issued.
+const PAXOS_REMOVED: &str = "the paxos driver is removed. Do not change this cluster to openraft: the new timestamps can be equal to or lower than the timestamps that the paxos cluster issued. See https://github.com/prisma-risk/tsoracle/blob/main/docs/deployment.md#the-paxos-driver-is-removed";
+
 /// Refuse a driver name that no `serve` subcommand has. The process exits as
 /// clap does for a usage error, but the message names the drivers that exist.
 fn unknown_driver(words: &[std::ffi::OsString]) -> ! {
@@ -66,14 +70,16 @@ fn unknown_driver(words: &[std::ffi::OsString]) -> ! {
         .first()
         .map(|word| word.to_string_lossy())
         .unwrap_or_default();
-    Cli::command()
-        .error(
-            ErrorKind::InvalidSubcommand,
-            format!(
-                "unknown driver '{driver}'; available drivers: {}",
-                available_drivers().join(", ")
-            ),
+    let message = if driver == "paxos" {
+        PAXOS_REMOVED.to_owned()
+    } else {
+        format!(
+            "unknown driver '{driver}'; available drivers: {}",
+            available_drivers().join(", ")
         )
+    };
+    Cli::command()
+        .error(ErrorKind::InvalidSubcommand, message)
         .exit()
 }
 

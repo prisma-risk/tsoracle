@@ -132,7 +132,7 @@ The openraft driver uses tonic gRPC. The peer proto lives alongside the standalo
 
 It uses unary RPCs plus a client-streaming snapshot RPC (`SnapshotChunk` body after a header message; chunk size = `SNAPSHOT_CHUNK_SIZE`). It pools tonic channels per peer.
 
-Peer mTLS is `PeerTlsConfig { cert, key, ca }` on the per-driver config struct (`crates/tsoracle-standalone/src/config.rs:68-72`). Admin mTLS is `AdminTlsConfig` (line 88) and lives on `OpenraftConfig` only (line 111). The Helm chart fails openraft HA renders without `tls.enabled=true` unless `tls.allowInsecurePeer=true` is explicitly set ([#452](https://github.com/prisma-risk/tsoracle/pull/452)).
+Peer mTLS is `PeerTlsConfig { cert, key, ca }` on the per-driver config struct (`crates/tsoracle-standalone/src/config.rs:67-71`). Admin mTLS is `AdminTlsConfig` (line 87) and lives on `OpenraftConfig` only (line 110). The Helm chart fails openraft HA renders without `tls.enabled=true` unless `tls.allowInsecurePeer=true` is explicitly set ([#452](https://github.com/prisma-risk/tsoracle/pull/452)).
 
 Per-RPC deadline handling on the openraft peer transport ([#443](https://github.com/prisma-risk/tsoracle/pull/443)): the shared `unary_call` helper applies `timeout(option.hard_ttl(), …)` and evicts the cached channel on transport-error or deadline. Important detail: openraft's `append_entries` does *not* self-wrap in `C::timeout` (only `vote` and `transfer_leader` do), so a transport that ignores `RPCOption` silently black-holes replication until TCP keepalive notices.
 
@@ -151,7 +151,7 @@ The openraft driver also exposes a piggyback trait (`OpenraftHighWaterHost`) for
 
 These are known gaps rather than bugs — they shape what's safe to deploy where:
 
-- **Single-active leadership-stream lease** — the openraft driver does not limit how many servers consume the leadership stream of one driver. Revisit this if two servers can share one driver.
+- **Single-active leadership-stream lease** — use one `Server` for each driver. Two servers can take the same `Arc<dyn ConsensusDriver>`, and the openraft driver does not refuse the second one. Both servers then have the same leader epoch, so the epoch check of the failover fence cannot tell them apart, and both can issue the same timestamps.
 - **Openraft snapshot-publish TOCTOU** — guarded at the toolkit layer; the driver does not need to re-guard.
 
 ---

@@ -113,7 +113,7 @@ The application client should be configured with all pod addresses (or the headl
 
 ## The Paxos driver is removed
 
-tsoracle has no `paxos` driver any more. The chart, the container entrypoint and `tsoracle serve` refuse `paxos` and name the drivers that exist: `file` and `openraft`. The last versions of `tsoracle-driver-paxos` and `tsoracle-paxos-toolkit` stay on crates.io, but they get no more releases.
+tsoracle has no `paxos` driver any more. The chart, the container entrypoint and `tsoracle serve` refuse `paxos` before they write to the data directory, and give a link to this note.
 
 A paxos cluster cannot change in place to `openraft`:
 
@@ -121,6 +121,22 @@ A paxos cluster cannot change in place to `openraft`:
 - The two drivers do not share a peer protocol. A cluster cannot run nodes of both.
 - No command moves the high-water mark from a paxos cluster to an openraft cluster. `tsoracle init --seed-physical-ms` seeds the `file` driver only.
 
-**Do not upgrade a paxos release with `--set driver=openraft`.** The chart accepts that value, and the pods keep their volumes, but the openraft driver uses its own directory on them. The new cluster starts empty, at high-water 0. It then issues timestamps from the wall clock of its leader, and it has no record of the timestamps that the paxos cluster issued. The new timestamps can be equal to or lower than the old ones.
+**Do not change the driver of a paxos release to `openraft`.** The new cluster starts empty, at high-water 0, in its own directory on the volumes. It then issues timestamps from the wall clock of its leader, and it has no record of the timestamps that the paxos cluster issued. The new timestamps can be equal to or lower than the old ones.
 
-To keep a paxos cluster, pin the chart, the image and the crates to the last release that has the driver.
+There are two ways to make this change by accident:
+
+- You set `driver=openraft`, in a values file or with `--set`.
+- Your values file has no `driver` line. The chart default is `openraft`, so an upgrade of an old paxos release then selects `openraft`.
+
+The chart renders in both cases, because it cannot see the driver of the old release. The entrypoint finds the paxos data on the volume of the pod and refuses to start `openraft` there. This check needs an image without the paxos driver, and it cannot find the data if the pod has a new volume. Before you upgrade a release, read its present driver with `helm get values <release> --all`.
+
+To keep a paxos cluster, stay on the last versions that have the driver:
+
+| Artifact | Last version with the driver | First version without it |
+|---|---|---|
+| `tsoracle`, its container image and its Helm chart | 2.4.0 | 3.0.0 |
+| `tsoracle-standalone` | 1.5.2 | 2.0.0 |
+| `tsoracle-driver-paxos` | 2.0.6 | none |
+| `tsoracle-paxos-toolkit` | 1.0.7 | none |
+
+These crate versions stay on crates.io. `tsoracle-driver-paxos` and `tsoracle-paxos-toolkit` get no more releases. The image and the chart have the version of the `tsoracle` crate: `ghcr.io/prisma-risk/tsoracle:2.4.0` and `oci://ghcr.io/prisma-risk/charts/tsoracle` version `2.4.0`. Pin these versions, because the `latest` image moves to a release without the driver. The lean images never had the driver.

@@ -630,28 +630,55 @@ fn default_features_include_every_driver() {
     );
 }
 
-/// `serve` must refuse a driver that does not exist, with a usage error that
-/// names the drivers that do. Paxos is the name to try: it was a driver, so
-/// scripts can still ask for it, and they pass its flags too.
-#[cfg(all(feature = "file", feature = "openraft"))]
-#[tokio::test]
-async fn serve_paxos_is_refused_and_names_the_drivers() {
+/// Run `serve <driver>` with the flags of a cluster node, check that it is a
+/// usage error that does not touch the disk, and return the error text.
+async fn refused_serve(driver: &str) -> String {
     let dir = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_tsoracle"))
         .current_dir(dir.path())
-        .args(["serve", "paxos", "--node-id", "1", "--data-dir", "data"])
+        .args(["serve", driver, "--node-id", "1", "--data-dir", "data"])
         .output()
         .await
         .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
-    assert!(
-        stderr.contains("unknown driver 'paxos'; available drivers: file, openraft"),
-        "stderr: {stderr}"
-    );
     assert_eq!(
         std::fs::read_dir(dir.path()).unwrap().count(),
         0,
         "a refused driver must not touch the disk"
+    );
+    stderr
+}
+
+/// `serve` must refuse a driver that does not exist, with a usage error that
+/// names the drivers that do.
+#[cfg(all(feature = "file", feature = "openraft"))]
+#[tokio::test]
+async fn serve_unknown_driver_is_refused_and_names_the_drivers() {
+    let stderr = refused_serve("etcd").await;
+    assert!(
+        stderr.contains("unknown driver 'etcd'; available drivers: file, openraft"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("paxos"), "stderr: {stderr}");
+}
+
+/// Paxos was a driver, so scripts can still ask for it. The refusal must warn
+/// against a change of the cluster to openraft, which can give timestamps that
+/// are not above the old ones, and must not give openraft as an available driver.
+#[tokio::test]
+async fn serve_paxos_is_refused_and_warns_against_openraft() {
+    let stderr = refused_serve("paxos").await;
+    for part in [
+        "the paxos driver is removed",
+        "Do not change this cluster to openraft",
+        "equal to or lower than the timestamps that the paxos cluster issued",
+        "https://github.com/prisma-risk/tsoracle/blob/main/docs/deployment.md#the-paxos-driver-is-removed",
+    ] {
+        assert!(stderr.contains(part), "missing {part:?}, stderr: {stderr}");
+    }
+    assert!(
+        !stderr.contains("available drivers"),
+        "the refusal must not offer another driver, stderr: {stderr}"
     );
 }

@@ -285,14 +285,17 @@ async fn wait_for_leader(nodes: &[RaftNode], timeout: Duration) -> anyhow::Resul
                 .iter()
                 .map(|n| {
                     let metrics = n.raft.metrics().borrow_watched().clone();
+                    let voters: Vec<_> = metrics.membership_config.voter_ids().collect();
                     format!(
-                        "node {} state={:?} term={:?} leader={:?}",
+                        "node {} state={:?} term={:?} leader={:?} voters={voters:?}",
                         n.node_id.0, metrics.state, metrics.current_term, metrics.current_leader
                     )
                 })
                 .collect();
             bail!(
-                "raft topology: no leader within {timeout:?}; snapshots:\n  {}",
+                "raft topology: not every node has a leader and {} voters within {timeout:?}; \
+                 snapshots:\n  {}",
+                nodes.len(),
                 snapshots.join("\n  ")
             );
         }
@@ -815,7 +818,9 @@ mod tests {
             Err(err) => {
                 let msg = format!("{err:#}");
                 assert!(
-                    msg.contains("no leader within") && msg.contains("snapshots:"),
+                    msg.contains("not every node has a leader and 3 voters within")
+                        && msg.contains("snapshots:")
+                        && msg.contains("voters=["),
                     "unexpected error: {msg}",
                 );
             }

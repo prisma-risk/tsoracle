@@ -39,7 +39,7 @@ Run the yield-point suite with:
 Source sites call `tsoracle_yieldpoint::yieldpoint!(...)` directly — there is no per-crate wrapper. The macro has a single form, since yield points have no typed return; they only pause and resume:
 
 ```rust
-tsoracle_yieldpoint::yieldpoint!("standalone_host::apply_task::between_iterations");
+tsoracle_yieldpoint::yieldpoint!("server::fence::after_load_before_persist");
 ```
 
 With the feature off, the call expands to `{}` — zero code, no `tokio::sync::Notify`, no registry lookup.

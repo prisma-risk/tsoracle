@@ -55,7 +55,7 @@ It is also the canonical answer to the OpenSSF Best Practices `assurance_case` c
 
 - [`docs/failpoint-testing.md`](failpoint-testing.md) — the failpoint feature suite, run as `cargo test --workspace --features failpoints`.
 - [`docs/yieldpoint-testing.md`](yieldpoint-testing.md) — the yieldpoint feature suite for deterministic interleaving.
-- Recent regression tests anchored on this scaffolding: barrier-seq durable seed, snapshot publish TOCTOU, WatchGuard drop sync step-down, openraft graceful handoff.
+- Recent regression tests anchored on this scaffolding: lease projection after a leadership flap, snapshot publish TOCTOU, WatchGuard drop sync step-down, openraft graceful handoff.
 
 ### Argument 1.5: Decoder-path fuzzing
 

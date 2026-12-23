@@ -27,18 +27,70 @@ if helm template t "$chart" --set driver=file,replicas=3 >/dev/null 2>&1; then
     echo "file+replicas guard missing"; exit 1
 fi
 
-# invariant: a driver that does not exist must FAIL and name the drivers that do. paxos was a
-# driver, so old values files can still ask for it.
-if err=$(helm template t "$chart" --set driver=paxos,tls.allowInsecurePeer=true 2>&1); then
+# invariant: a driver that does not exist must FAIL and name the drivers that do
+if err=$(helm template t "$chart" --set driver=etcd,tls.allowInsecurePeer=true 2>&1); then
     echo "unknown-driver guard missing"; exit 1
 fi
 echo "$err" | grep -q "driver must be file or openraft" || { echo "unknown driver: message must name the drivers, got: $err"; exit 1; }
 
-# invariant: the image entrypoint refuses the same driver in the same way
-if err=$(DRIVER=paxos sh "$chart/../../entrypoint.sh" 2>&1); then
+# The paxos driver is removed, and openraft on the same cluster can give timestamps that are not
+# above the old ones. Each refusal of paxos must say so, link the note, and not offer openraft.
+assert_paxos_refusal() {
+    for part in \
+        "the paxos driver is removed" \
+        "to openraft: the new timestamps can be equal to or lower than the timestamps that the paxos cluster issued" \
+        "https://github.com/prisma-risk/tsoracle/blob/main/docs/deployment.md#the-paxos-driver-is-removed"; do
+        echo "$2" | grep -qF "$part" || { echo "$1: message must have '$part', got: $2"; exit 1; }
+    done
+    if echo "$2" | grep -q "must be file or openraft\|want file|openraft"; then
+        echo "$1: message must not offer openraft, got: $2"; exit 1
+    fi
+}
+
+# invariant: the chart refuses driver=paxos with the paxos text
+if err=$(helm template t "$chart" --set driver=paxos,tls.allowInsecurePeer=true 2>&1); then
+    echo "paxos guard missing"; exit 1
+fi
+assert_paxos_refusal "chart" "$err"
+
+# The entrypoint cases run the script with a stub `tsoracle` that prints its arguments.
+entrypoint="$chart/../../entrypoint.sh"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/bin" "$work/data"
+printf '#!/bin/sh\necho "started: $*"\n' >"$work/bin/tsoracle"
+printf '#!/bin/sh\necho t-0\n' >"$work/bin/hostname"
+chmod +x "$work/bin/tsoracle" "$work/bin/hostname"
+run_entrypoint() {
+    PATH="$work/bin:$PATH" DRIVER="$1" DATA_DIR="$work/data" REPLICAS=3 STATEFULSET_NAME=t \
+        PEER_SERVICE=t-peer POD_NAMESPACE=default sh "$entrypoint" 2>&1
+}
+
+# control: with an empty volume the entrypoint starts openraft
+out=$(run_entrypoint openraft) || { echo "entrypoint: openraft must start, got: $out"; exit 1; }
+echo "$out" | grep -q "^started: serve openraft --id 1 " || { echo "entrypoint: openraft must start, got: $out"; exit 1; }
+
+# invariant: the entrypoint refuses a driver that does not exist and names the drivers that do
+if err=$(run_entrypoint etcd); then
     echo "entrypoint: unknown-driver guard missing"; exit 1
 fi
-echo "$err" | grep -q "unknown DRIVER: paxos (want file|openraft)" || { echo "entrypoint: message must name the drivers, got: $err"; exit 1; }
+echo "$err" | grep -qF "unknown DRIVER: etcd (want file|openraft)" || { echo "entrypoint: message must name the drivers, got: $err"; exit 1; }
+
+# invariant: the entrypoint refuses DRIVER=paxos with the paxos text
+if err=$(run_entrypoint paxos); then
+    echo "entrypoint: paxos guard missing"; exit 1
+fi
+assert_paxos_refusal "entrypoint" "$err"
+[ -z "$(ls -A "$work/data")" ] || { echo "entrypoint: a refused driver must not write to DATA_DIR"; exit 1; }
+
+# invariant: the entrypoint refuses openraft on a volume that has the RocksDB of a paxos node. The
+# chart cannot see this case when a values file has no driver line, because openraft is the default.
+: >"$work/data/CURRENT"
+if err=$(run_entrypoint openraft); then
+    echo "entrypoint: paxos data guard missing"; exit 1
+fi
+assert_paxos_refusal "entrypoint with paxos data" "$err"
+[ "$(ls -A "$work/data")" = CURRENT ] || { echo "entrypoint: a refused volume must stay as it is"; exit 1; }
 
 # invariant: tls.enabled without secretName must FAIL
 if helm template t "$chart" --set driver=openraft,tls.enabled=true >/dev/null 2>&1; then

@@ -41,6 +41,12 @@ elif [ -n "${METRICS_LISTEN:-}" ]; then
 fi
 common="--window-ahead ${WINDOW_AHEAD} --failover-advance ${FAILOVER_ADVANCE} --log ${LOG_LEVEL} ${metrics}"
 
+# Refuse a paxos cluster. $1 says how the script knows that it is one.
+refuse_paxos() {
+    echo "$1: the paxos driver is removed. Do not change this cluster to openraft: the new timestamps can be equal to or lower than the timestamps that the paxos cluster issued. See https://github.com/prisma-risk/tsoracle/blob/main/docs/deployment.md#the-paxos-driver-is-removed" >&2
+    exit 1
+}
+
 case "$DRIVER" in
 file)
     # shellcheck disable=SC2086
@@ -50,6 +56,12 @@ file)
         $client_tls $common
     ;;
 openraft)
+    # The paxos driver kept its RocksDB directly in DATA_DIR, and CURRENT is a file of each RocksDB.
+    # The openraft driver uses DATA_DIR/raft and the file driver does not use RocksDB. This check
+    # finds a paxos release that gets openraft from a changed driver value or from the chart default.
+    if [ -e "${DATA_DIR}/CURRENT" ]; then
+        refuse_paxos "${DATA_DIR} has the data of a paxos cluster"
+    fi
     : "${REPLICAS:?REPLICAS must be set}"
     : "${STATEFULSET_NAME:?STATEFULSET_NAME must be set}"
     : "${PEER_SERVICE:?PEER_SERVICE must be set}"
@@ -83,6 +95,9 @@ openraft)
         --admin-listen "127.0.0.1:${ADMIN_PORT}" \
         --raft-dir "${DATA_DIR}/raft" \
         $peer_tls $client_tls $common $bootstrap $allow_insecure_peer
+    ;;
+paxos)
+    refuse_paxos "DRIVER=paxos"
     ;;
 *)
     echo "unknown DRIVER: $DRIVER (want file|openraft)" >&2
