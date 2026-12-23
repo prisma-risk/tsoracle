@@ -1,0 +1,261 @@
+//
+//  ░▀█▀░█▀▀░█▀█░█▀▄░█▀█░█▀▀░█░░░█▀▀
+//  ░░█░░▀▀█░█░█░█▀▄░█▀█░█░░░█░░░█▀▀
+//  ░░▀░░▀▀▀░▀▀▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
+//
+//  tsoracle — Distributed Timestamp Oracle
+//  https://www.tsoracle.rs
+//
+//  Copyright (c) 2026 PrismaRisk Inc.
+//
+//  Licensed under the Apache License, Version 2.0 (the "License");
+//  you may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at
+//
+//      https://www.apache.org/licenses/LICENSE-2.0
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+//
+
+//! A client call during the time in which a cluster has no leader.
+//!
+//! Three real servers and the real client run on simulated network and time. The nodes share one
+//! durable high water. A test script moves leadership.
+//!
+//! Opt in: `cargo test -p tsoracle-tests --features dst --test client_leaderless_dst`.
+
+use core::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::Stream;
+use tsoracle_client::{Client, ClientBuilder, ClientError, RetryPolicy};
+use tsoracle_consensus::{ConsensusDriver, ConsensusError, LeaderState};
+use tsoracle_core::{Epoch, PeerEndpoint};
+use tsoracle_server::test_fakes::InMemoryDriver;
+use tsoracle_server::{Clock, Server};
+use tsoracle_server_testkit::{into_sim_parts, serve, sim_channel};
+
+const PORT: u16 = 9_999;
+const NODES: [&str; 3] = ["node-0", "node-1", "node-2"];
+const EPOCH_BASE_MS: u64 = 1_700_000_000_000;
+
+/// The first leader stops at this time.
+const LEADER_STOPS_AT: Duration = Duration::from_secs(1);
+/// The load continues for this time after the next leader starts.
+const LOAD_AFTER_ELECTION: Duration = Duration::from_secs(5);
+
+/// One node of a cluster: its own view of leadership over the durable state that all nodes share.
+struct NodeDriver {
+    durable: Arc<InMemoryDriver>,
+    leadership: InMemoryDriver,
+}
+
+#[async_trait::async_trait]
+impl ConsensusDriver for NodeDriver {
+    fn leadership_events(&self) -> Pin<Box<dyn Stream<Item = LeaderState> + Send>> {
+        self.leadership.leadership_events()
+    }
+
+    async fn load_high_water(&self) -> Result<u64, ConsensusError> {
+        self.durable.load_high_water().await
+    }
+
+    async fn persist_high_water(&self, at_least: u64, epoch: Epoch) -> Result<u64, ConsensusError> {
+        self.durable.persist_high_water(at_least, epoch).await
+    }
+}
+
+/// The wall clock of all nodes. It follows the simulated time.
+struct SimClock;
+
+impl Clock for SimClock {
+    fn now_ms(&self) -> u64 {
+        let elapsed = turmoil::sim_elapsed().unwrap_or_default();
+        EPOCH_BASE_MS + elapsed.as_millis() as u64
+    }
+}
+
+struct Cluster {
+    nodes: Vec<Arc<NodeDriver>>,
+}
+
+impl Cluster {
+    fn new() -> Self {
+        let durable = Arc::new(InMemoryDriver::new());
+        let nodes = NODES
+            .iter()
+            .map(|_| {
+                Arc::new(NodeDriver {
+                    durable: durable.clone(),
+                    leadership: InMemoryDriver::new(),
+                })
+            })
+            .collect();
+        Cluster { nodes }
+    }
+
+    /// `leader` wins `epoch`, and each other node names it.
+    fn elect(&self, leader: usize, epoch: Epoch) {
+        let endpoint = PeerEndpoint::try_from(format!("{}:{PORT}", NODES[leader])).unwrap();
+        for (index, node) in self.nodes.iter().enumerate() {
+            if index == leader {
+                node.leadership.become_leader(epoch);
+            } else {
+                node.leadership
+                    .become_follower_with_epoch(Some(endpoint.clone()), Some(epoch));
+            }
+        }
+    }
+
+    /// An election starts at `epoch`. Each node answers, and no node names a leader.
+    fn lose_leader(&self, epoch: Epoch) {
+        for node in &self.nodes {
+            node.leadership
+                .become_follower_with_epoch(None, Some(epoch));
+        }
+    }
+}
+
+/// What one sequential caller saw.
+#[derive(Debug, Default)]
+struct Tally {
+    succeeded: u64,
+    errors: Vec<String>,
+    backward_steps: u64,
+    slowest_call: Duration,
+}
+
+async fn sim_client() -> Result<Client, ClientError> {
+    ClientBuilder::endpoints(NODES.iter().map(|node| format!("{node}:{PORT}")).collect())
+        .retry_policy(RetryPolicy {
+            max_attempts: 50,
+            overall_deadline: Duration::from_secs(20),
+            ..RetryPolicy::default()
+        })
+        .channel_connector(|endpoint: &str| {
+            let endpoint = endpoint.to_string();
+            async move {
+                sim_channel(&endpoint)
+                    .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)
+            }
+        })
+        .build()
+        .await
+}
+
+/// Run one caller across a leader change in which no node leads for `leaderless`.
+fn load_across_leader_change(leaderless: Duration) -> Tally {
+    let load_until = LEADER_STOPS_AT + leaderless + LOAD_AFTER_ELECTION;
+    let cluster = Arc::new(Cluster::new());
+    let tally = Arc::new(Mutex::new(Tally::default()));
+    let first_calls = Arc::new(AtomicU64::new(0));
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(60))
+        .min_message_latency(Duration::from_millis(1))
+        .max_message_latency(Duration::from_millis(1))
+        .build();
+
+    for (index, name) in NODES.into_iter().enumerate() {
+        let node = cluster.nodes[index].clone();
+        sim.host(name, move || {
+            let node = node.clone();
+            async move {
+                let server = Server::builder()
+                    .consensus_driver(node)
+                    .clock(Arc::new(SimClock))
+                    .build()
+                    .unwrap();
+                let parts = into_sim_parts(server)?;
+                serve(parts.routes, PORT).await
+            }
+        });
+    }
+
+    let election_calls = first_calls.clone();
+    sim.client("election", async move {
+        cluster.elect(0, Epoch(1));
+        tokio::time::sleep(LEADER_STOPS_AT).await;
+        assert!(
+            election_calls.load(Ordering::SeqCst) > 0,
+            "the load must run before the first leader stops",
+        );
+        cluster.lose_leader(Epoch(1));
+        tokio::time::sleep(leaderless).await;
+        cluster.elect(1, Epoch(2));
+        Ok(())
+    });
+
+    let seen = tally.clone();
+    sim.client("caller", async move {
+        // Let the listeners bind before the first call.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let client = sim_client().await?;
+        let mut last = None;
+        while turmoil::sim_elapsed().unwrap() < load_until {
+            let started = tokio::time::Instant::now();
+            let outcome = client.get_ts().await;
+            let mut seen = seen.lock().unwrap();
+            seen.slowest_call = seen.slowest_call.max(started.elapsed());
+            match outcome {
+                Ok(timestamp) => {
+                    if last.is_some_and(|last| timestamp <= last) {
+                        seen.backward_steps += 1;
+                    }
+                    last = Some(timestamp);
+                    seen.succeeded += 1;
+                    first_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(err) => seen.errors.push(err.to_string()),
+            }
+        }
+        Ok(())
+    });
+
+    sim.run().unwrap();
+    std::mem::take(&mut *tally.lock().unwrap())
+}
+
+/// Assert that a leader change with this gap is a pause for the caller and not an error.
+fn assert_change_is_only_a_pause(leaderless: Duration) {
+    let tally = load_across_leader_change(leaderless);
+    println!(
+        "no leader for {leaderless:?}: {} calls succeeded, {} failed, slowest {:?}, first error {:?}",
+        tally.succeeded,
+        tally.errors.len(),
+        tally.slowest_call,
+        tally.errors.first(),
+    );
+    assert_eq!(
+        tally.backward_steps, 0,
+        "each timestamp must be larger than the one before"
+    );
+    assert_eq!(
+        tally.errors.len(),
+        0,
+        "a call must wait for the next leader while its deadline has room; first error: {:?}",
+        tally.errors.first(),
+    );
+    // The waiting call starts after the leader stops, at most one short call later.
+    assert!(
+        tally.slowest_call >= leaderless.saturating_sub(Duration::from_millis(100)),
+        "one call must span the {leaderless:?} without a leader; slowest: {:?}",
+        tally.slowest_call,
+    );
+}
+
+#[test]
+fn a_call_waits_while_no_node_names_a_leader() {
+    assert_change_is_only_a_pause(Duration::from_secs(2));
+}
+
+#[test]
+fn a_leader_change_without_a_gap_gives_no_error() {
+    assert_change_is_only_a_pause(Duration::ZERO);
+}

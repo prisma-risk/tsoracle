@@ -52,7 +52,19 @@ pub(crate) fn classify_not_leader_hint(
             let epoch = hint
                 .leader_epoch
                 .map(|epoch| Epoch::from_wire(epoch.hi, epoch.lo).0);
-            (hint.leader_endpoint, epoch)
+            let Some(hinted_endpoint) = hint.leader_endpoint else {
+                // The peer reports that it does not lead and names no leader. This is the same
+                // answer as no trailer. An epoch alone says that a term began, not who leads it,
+                // so it neither moves the cache nor stops the wait.
+                #[cfg(feature = "tracing")]
+                tracing::debug!(
+                    endpoint = %endpoint,
+                    hint_epoch = ?epoch,
+                    "tsoracle-client: leader hint names no endpoint; no leader yet",
+                );
+                return AttemptOutcome::NoLeaderYet(status);
+            };
+            (Some(hinted_endpoint), epoch)
         }
         LeaderHintLookup::Absent => {
             // No leader-hint trailer: the peer is up but no leader is known

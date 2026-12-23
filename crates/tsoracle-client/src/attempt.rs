@@ -58,10 +58,10 @@ pub(crate) enum AttemptOutcome {
         epoch: Option<u128>,
     },
     /// A reachable peer returned `FAILED_PRECONDITION` with **no** leader-hint
-    /// trailer: it cannot redirect us because no leader is known yet. Distinct
-    /// from `HintUnusable` (which carries an actionable-but-unfollowable hint)
-    /// so the retry loop can ride out an in-progress election. Carries the
-    /// originating status as `last_err`.
+    /// trailer, or with a hint that names no endpoint: it cannot redirect us
+    /// because no leader is known yet. Distinct from `HintUnusable` (which
+    /// carries an actionable-but-unfollowable hint) so the retry loop can ride
+    /// out an in-progress election. Carries the originating status as `last_err`.
     NoLeaderYet(tonic::Status),
     /// A NOT_LEADER carrying a hint the client could not follow. `reason`
     /// distinguishes transient cluster flux the loop rides out (`StaleEpoch`)

@@ -73,6 +73,10 @@ name              = "client_e2e_dst"
 required-features = ["dst"]
 
 [[test]]
+name              = "client_leaderless_dst"
+required-features = ["dst"]
+
+[[test]]
 name              = "client_freshness_dst"
 required-features = ["dst"]
 

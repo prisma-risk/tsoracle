@@ -137,7 +137,7 @@ const MAX_TOTAL_LEADER_REDIRECTS: u32 = MAX_LEADER_REDIRECTS * 4;
 ///
 /// When a pass over the worklist ends without a timestamp, `issue_rpc` re-polls
 /// (backing off, bounded by `overall_deadline`) **only** if that pass saw a
-/// reachable server report an in-progress election: an absent-hint NOT_LEADER
+/// reachable server report an in-progress election: a NOT_LEADER that names no leader
 /// (`AttemptOutcome::NoLeaderYet`), a `HintUnusable { reason: StaleEpoch }`, or the
 /// `MAX_LEADER_REDIRECTS` cap being hit (a churning leadership transfer). A pass
 /// that only hit transport failures or deterministic hint rejections
@@ -170,7 +170,7 @@ pub(crate) async fn issue_rpc(
     // surfaced, and the failed-attempt budget (so `RetryPolicy::max_attempts`
     // keeps its documented whole-call meaning — see the field's rustdoc).
     let mut last_err: Option<ClientError> = None;
-    // The most recent in-progress-election signal — an absent-hint NOT_LEADER,
+    // The most recent in-progress-election signal — a NOT_LEADER that names no leader,
     // a stale leader hint, or the redirect cap being hit. Tracked separately
     // from `last_err` because it is *sticky*: a later transport-class straggler
     // (typically a `DeadlineExceeded` on the final attempt, whose budget the
@@ -407,6 +407,9 @@ fn surface_error(
 ///   read as "no leader yet".
 /// - `FAILED_PRECONDITION` with a usable leader-endpoint hint → follow the hint
 ///   within the redirect and attempt bounds.
+/// - `FAILED_PRECONDITION` whose hint names no leader endpoint → an election
+///   signal: the server does not lead and knows no leader. Ride it out without
+///   charging the attempt budget.
 /// - `FAILED_PRECONDITION` whose hint cannot outrank the cached leader (an
 ///   older-epoch / epoch-less hint) → an election signal: ride it out without
 ///   charging the attempt budget.
@@ -585,19 +588,21 @@ pub(crate) async fn issue_seq_rpc(
                                 endpoint: hinted,
                                 epoch,
                             },
-                            // An election-in-progress signal: either a peer with no
-                            // leader to name yet (`NoLeaderYet`) or a lagging peer
+                            // An election-in-progress signal: either a peer whose hint
+                            // names no leader (`NoLeaderYet`) or a lagging peer
                             // pointing at an older-epoch leader (`StaleEpoch`). Both
                             // are pre-commit-certain — the server rejected before any
                             // durable advance — so ride out (no budget charge) rather
                             // than surfacing a hard error. The bare-FailedPrecondition
                             // pre-check above routes an absent trailer to the
-                            // definitive branch, so in practice only `StaleEpoch`
-                            // reaches here; folding `NoLeaderYet` into the same arm
-                            // keeps both election signals on one ride-out path and
-                            // stays correct if that pre-check ever changes.
-                            AO::NoLeaderYet(status)
-                            | AO::HintUnusable {
+                            // definitive branch, so that case does not reach here.
+                            AO::NoLeaderYet(status) => {
+                                saw_election_signal = true;
+                                election_signal = Some(status.clone());
+                                last_err = Some(ClientError::Rpc(status));
+                                continue;
+                            }
+                            AO::HintUnusable {
                                 status,
                                 reason: HintUnusableReason::StaleEpoch,
                             } => {
@@ -871,8 +876,13 @@ pub(crate) async fn issue_seq_batch_rpc(
                                 endpoint: hinted,
                                 epoch,
                             },
-                            AO::NoLeaderYet(status)
-                            | AO::HintUnusable {
+                            AO::NoLeaderYet(status) => {
+                                saw_election_signal = true;
+                                election_signal = Some(status.clone());
+                                last_err = Some(ClientError::Rpc(status));
+                                continue;
+                            }
+                            AO::HintUnusable {
                                 status,
                                 reason: HintUnusableReason::StaleEpoch,
                             } => {
@@ -2126,21 +2136,34 @@ mod tests {
         );
     }
 
-    /// A NOT_LEADER whose hint trailer is present but carries no endpoint (the
-    /// hint cannot be followed) classifies as `HintUnusable { Rejected }` on the
-    /// dense path — a definitive rejection, not an election ride-out — so
-    /// issue_seq_rpc fails fast within its attempt bound rather than looping to
-    /// the overall deadline. Exercises the `Err` outcome arm and its backoff.
+    /// A NOT_LEADER whose hint names no endpoint is the answer of a server that
+    /// does not lead and knows no leader. The server rejected the request before
+    /// any durable advance, so `issue_seq_rpc` waits for the leader and asks
+    /// again instead of ending the call.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn seq_endpointless_hint_fails_fast() {
-        // NOT_LEADER whose hint trailer is present but carries no endpoint → an
-        // unfollowable hint (HintUnusable::Rejected).
+    async fn seq_waits_while_the_hint_names_no_leader() {
+        const NO_LEADER_REPLIES: usize = 4;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server_calls = calls.clone();
         let addr = crate::test_support::FakeTso::new()
-            .on_get_seq(|_req| async {
-                Err(make_status_with_hint(tsoracle_proto::v1::LeaderHint {
-                    leader_endpoint: None,
-                    leader_epoch: None,
-                }))
+            .on_get_seq(move |req| {
+                let calls = server_calls.clone();
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) < NO_LEADER_REPLIES {
+                        return Err(make_status_with_hint(tsoracle_proto::v1::LeaderHint {
+                            leader_endpoint: None,
+                            leader_epoch: None,
+                        }));
+                    }
+                    let (hi, lo) = tsoracle_core::Epoch(9).to_wire();
+                    Ok(tsoracle_proto::v1::GetSeqResponse {
+                        key: req.key,
+                        start: 100,
+                        count: req.count,
+                        epoch: Some(tsoracle_proto::v1::EpochWire { hi, lo }),
+                    })
+                }
             })
             .spawn()
             .await;
@@ -2149,21 +2172,19 @@ mod tests {
             max_attempts: 2,
             per_attempt_deadline: Duration::from_secs(2),
             overall_deadline: Duration::from_secs(10),
-            base_backoff: Duration::ZERO,
+            base_backoff: Duration::from_millis(1),
             leader_ttl: Duration::from_secs(30),
         };
         let pool = ChannelPool::new(vec![format!("http://{addr}")], None, false, policy);
 
-        let start = Instant::now();
-        let result = issue_seq_rpc(&pool, "orders", 1).await;
-        let elapsed = start.elapsed();
-        assert!(
-            matches!(result, Err(ClientError::Rpc(_))),
-            "an unfollowable hint must surface a definitive Rpc error, got {result:?}",
-        );
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "an unfollowable hint must fail fast, not ride out the deadline; took {elapsed:?}",
+        let block = issue_seq_rpc(&pool, "orders", 1)
+            .await
+            .expect("the call must wait for the leader");
+        assert_eq!(block.start, 100);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            NO_LEADER_REPLIES + 1,
+            "the call must ask again after each answer that names no leader, and stop at the block",
         );
     }
 
@@ -2529,18 +2550,25 @@ mod tests {
         );
     }
 
-    /// Batch analogue of `seq_endpointless_hint_fails_fast`: a NOT_LEADER
-    /// whose hint is present but carries no endpoint classifies as
-    /// `HintUnusable { Rejected }` and causes `issue_seq_batch_rpc` to fail
-    /// fast rather than ride out the deadline.
+    /// Batch analogue of `seq_waits_while_the_hint_names_no_leader`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn seq_batch_endpointless_hint_fails_fast() {
+    async fn seq_batch_waits_while_the_hint_names_no_leader() {
+        const NO_LEADER_REPLIES: usize = 4;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server_calls = calls.clone();
         let addr = crate::test_support::FakeTso::new()
-            .on_get_seq_batch(|_req| async {
-                Err(make_status_with_hint(tsoracle_proto::v1::LeaderHint {
-                    leader_endpoint: None,
-                    leader_epoch: None,
-                }))
+            .on_get_seq_batch(move |req| {
+                let calls = server_calls.clone();
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) < NO_LEADER_REPLIES {
+                        return Err(make_status_with_hint(tsoracle_proto::v1::LeaderHint {
+                            leader_endpoint: None,
+                            leader_epoch: None,
+                        }));
+                    }
+                    Ok(batch_ok_response(req))
+                }
             })
             .spawn()
             .await;
@@ -2549,21 +2577,19 @@ mod tests {
             max_attempts: 2,
             per_attempt_deadline: Duration::from_secs(2),
             overall_deadline: Duration::from_secs(10),
-            base_backoff: Duration::ZERO,
+            base_backoff: Duration::from_millis(1),
             leader_ttl: Duration::from_secs(30),
         };
         let pool = ChannelPool::new(vec![format!("http://{addr}")], None, false, policy);
 
-        let start = Instant::now();
-        let result = issue_seq_batch_rpc(&pool, &[("orders", 1), ("invoices", 2)]).await;
-        let elapsed = start.elapsed();
-        assert!(
-            matches!(result, Err(ClientError::Rpc(_))),
-            "an unfollowable hint must surface a definitive Rpc error, got {result:?}",
-        );
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "an unfollowable hint must fail fast, not ride out the deadline; took {elapsed:?}",
+        let blocks = issue_seq_batch_rpc(&pool, &[("orders", 1), ("invoices", 2)])
+            .await
+            .expect("the call must wait for the leader");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            NO_LEADER_REPLIES + 1,
+            "the call must ask again after each answer that names no leader, and stop at the block",
         );
     }
 
