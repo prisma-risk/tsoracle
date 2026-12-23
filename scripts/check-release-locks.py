@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that the publish-age override lets in no young third-party version.
+"""Check the lock files and the build of the crates that the next publish sends to crates.io.
 
 `.cargo/config.toml` sets a minimum publish age. The release jobs in
 `.github/workflows/release-plz.yml` set `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow`, so that a
@@ -12,6 +12,12 @@ resolve from crates.io, as they do in `cargo publish`. The script reads the `Car
 `.crate` file. A third-party entry that the workspace `Cargo.lock` does not have got a new resolve.
 The script fails when such an entry is younger than the minimum publish age, or when it does not
 come from crates.io. It prints the older entries as a notice.
+
+When the lock files are good, the script packages the same crates again and builds each package. A
+crate can compile in the workspace and fail here, because the crates.io copy of a workspace crate
+can be different from the copy in the tree. Without this build, `cargo publish` finds the fault
+after it published some of the crates. The build comes after the age check, because it runs the
+build scripts of the third-party versions.
 
 Usage:
     python3 scripts/check-release-locks.py
@@ -98,10 +104,11 @@ def main() -> int:
 
     # Without a `-p`, `cargo package` packages the default members, so the list must not be empty.
     env = dict(os.environ, CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE="allow")
-    args = ["cargo", "package", "--no-verify", "--locked"]
+    args = ["cargo", "package", "--locked"]
     for name, _ in pending:
         args += ["-p", name]
-    subprocess.run(args, cwd=root, env=env, check=True)
+    # This call only makes the lock files. The build must wait for the age check below.
+    subprocess.run([*args, "--no-verify"], cwd=root, env=env, check=True)
 
     target = Path(metadata["target_directory"])
     workspace = lock_entries((root / "Cargo.lock").read_text())
@@ -157,7 +164,17 @@ def main() -> int:
         for line in failures:
             print(f"  {line}", file=sys.stderr)
         return 1
-    print(f"ok: {len(pending)} packaged locks add no young third-party version")
+    print(f"ok: {len(pending)} packaged locks add no young third-party version", flush=True)
+
+    if subprocess.run(args, cwd=root, env=env, check=False).returncode != 0:
+        print(
+            "A package does not build with the workspace crates that are on crates.io, so"
+            " `cargo publish` would stop. Release the workspace crate that the build needs, or"
+            " remove the dependency on it.",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"ok: {len(pending)} packages build with the workspace crates that are on crates.io")
     return 0
 
 
