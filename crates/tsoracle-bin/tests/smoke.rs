@@ -664,14 +664,14 @@ async fn serve_unknown_driver_is_refused_and_names_the_drivers() {
 }
 
 /// Paxos was a driver, so scripts can still ask for it. The refusal must warn
-/// against a change of the cluster to openraft, which can give timestamps that
-/// are not above the old ones, and must not give openraft as an available driver.
+/// against a change of the cluster to another driver, which can give timestamps
+/// that are not above the old ones, and must not offer an available driver.
 #[tokio::test]
-async fn serve_paxos_is_refused_and_warns_against_openraft() {
+async fn serve_paxos_is_refused_and_warns_against_another_driver() {
     let stderr = refused_serve("paxos").await;
     for part in [
         "the paxos driver is removed",
-        "Do not change this cluster to openraft",
+        "Do not change this cluster to another driver",
         "equal to or lower than the timestamps that the paxos cluster issued",
         "https://github.com/prisma-risk/tsoracle/blob/main/docs/deployment.md#the-paxos-driver-is-removed",
     ] {

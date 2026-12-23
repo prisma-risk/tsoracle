@@ -33,17 +33,17 @@ if err=$(helm template t "$chart" --set driver=etcd,tls.allowInsecurePeer=true 2
 fi
 echo "$err" | grep -q "driver must be file or openraft" || { echo "unknown driver: message must name the drivers, got: $err"; exit 1; }
 
-# The paxos driver is removed, and openraft on the same cluster can give timestamps that are not
-# above the old ones. Each refusal of paxos must say so, link the note, and not offer openraft.
+# The paxos driver is removed, and another driver on the same cluster can give timestamps that are
+# not above the old ones. Each refusal of paxos must say so, link the note, and not offer a driver.
 assert_paxos_refusal() {
     for part in \
         "the paxos driver is removed" \
-        "to openraft: the new timestamps can be equal to or lower than the timestamps that the paxos cluster issued" \
+        "to another driver: the new timestamps can be equal to or lower than the timestamps that the paxos cluster issued" \
         "https://github.com/prisma-risk/tsoracle/blob/main/docs/deployment.md#the-paxos-driver-is-removed"; do
         echo "$2" | grep -qF "$part" || { echo "$1: message must have '$part', got: $2"; exit 1; }
     done
     if echo "$2" | grep -q "must be file or openraft\|want file|openraft"; then
-        echo "$1: message must not offer openraft, got: $2"; exit 1
+        echo "$1: message must not offer a driver, got: $2"; exit 1
     fi
 }
 
@@ -83,13 +83,15 @@ fi
 assert_paxos_refusal "entrypoint" "$err"
 [ -z "$(ls -A "$work/data")" ] || { echo "entrypoint: a refused driver must not write to DATA_DIR"; exit 1; }
 
-# invariant: the entrypoint refuses openraft on a volume that has the RocksDB of a paxos node. The
+# invariant: the entrypoint refuses each driver on a volume that has the RocksDB of a paxos node. The
 # chart cannot see this case when a values file has no driver line, because openraft is the default.
 : >"$work/data/CURRENT"
-if err=$(run_entrypoint openraft); then
-    echo "entrypoint: paxos data guard missing"; exit 1
-fi
-assert_paxos_refusal "entrypoint with paxos data" "$err"
+for driver in openraft file; do
+    if err=$(run_entrypoint "$driver"); then
+        echo "entrypoint: paxos data guard missing for $driver"; exit 1
+    fi
+    assert_paxos_refusal "entrypoint with paxos data and driver $driver" "$err"
+done
 [ "$(ls -A "$work/data")" = CURRENT ] || { echo "entrypoint: a refused volume must stay as it is"; exit 1; }
 
 # invariant: tls.enabled without secretName must FAIL

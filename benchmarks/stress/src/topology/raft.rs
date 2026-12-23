@@ -260,7 +260,7 @@ impl RaftTopology {
             .await
             .context("raft topology: initialize membership")?;
 
-        wait_for_leader(&nodes, Duration::from_secs(2)).await?;
+        wait_for_leader(&nodes, Duration::from_secs(30)).await?;
 
         Ok(RaftTopology {
             controller: RaftController {

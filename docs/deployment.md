@@ -121,14 +121,14 @@ A paxos cluster cannot change in place to `openraft`:
 - The two drivers do not share a peer protocol. A cluster cannot run nodes of both.
 - No command moves the high-water mark from a paxos cluster to an openraft cluster. `tsoracle init --seed-physical-ms` seeds the `file` driver only.
 
-**Do not change the driver of a paxos release to `openraft`.** The new cluster starts empty, at high-water 0, in its own directory on the volumes. It then issues timestamps from the wall clock of its leader, and it has no record of the timestamps that the paxos cluster issued. The new timestamps can be equal to or lower than the old ones.
+**Do not change the driver of a paxos release to `openraft`.** The new cluster starts empty, at high-water 0, in its own directory on the volumes. It then issues timestamps from the wall clock of its leader, and it has no record of the timestamps that the paxos cluster issued. The new timestamps can be equal to or lower than the old ones. The `file` driver has the same risk, because it also starts at high-water 0 on an empty volume.
 
 There are two ways to make this change by accident:
 
 - You set `driver=openraft`, in a values file or with `--set`.
 - Your values file has no `driver` line. The chart default is `openraft`, so an upgrade of an old paxos release then selects `openraft`.
 
-The chart renders in both cases, because it cannot see the driver of the old release. The entrypoint finds the paxos data on the volume of the pod and refuses to start `openraft` there. This check needs an image without the paxos driver, and it cannot find the data if the pod has a new volume. Before you upgrade a release, read its present driver with `helm get values <release> --all`.
+The chart renders in both cases, because it cannot see the driver of the old release. The entrypoint finds the paxos data on the volume of the pod and refuses to start another driver there. This check needs an image without the paxos driver, and it cannot find the data if the pod has a new volume. Before you upgrade a release, read its present driver with `helm get values <release> --all`.
 
 To keep a paxos cluster, stay on the last versions that have the driver:
 

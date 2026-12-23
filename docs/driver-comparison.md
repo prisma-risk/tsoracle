@@ -91,7 +91,7 @@ The dense path is non-idempotent on purpose: a committed advance the client neve
 Definitions live in `crates/tsoracle-standalone/src/admin/`. The `MembershipAdmin` trait (mod.rs:97-104) is implemented by:
 
 - `OpenraftMembershipAdmin` (admin/openraft.rs:40-260) — wires `list_members`, `add_learner`, `promote`, `remove` directly to `Raft::add_learner` / `Raft::change_membership`. Guards against removing the last voter; allows the leader to remove itself (steps down after commit). Maps openraft errors to admin-domain errors (`ForwardToLeader → NotLeader`, `LearnerNotFound → NotMember`, …).
-- `UnsupportedAdmin` (admin/mod.rs:109-133) — used by `file`. Every mutating call returns `AdminError::Unsupported`. `list_members` returns a fixed view passed at construction.
+- `UnsupportedAdmin` (admin/mod.rs:187-218) — used by `file`. Every mutating call returns `AdminError::Unsupported`. `list_members` returns a fixed view passed at construction.
 
 The admin proto (`proto/admin.proto`) is the same for all drivers; what differs is the impl behind the trait. For openraft, the admin service runs on its own `--admin-listen` port with an `AdminInsecureRoutable` guard at `drivers/openraft/mod.rs:131-141` that rejects plaintext admin on a routable address (loopback is fine).
 

@@ -43,9 +43,16 @@ common="--window-ahead ${WINDOW_AHEAD} --failover-advance ${FAILOVER_ADVANCE} --
 
 # Refuse a paxos cluster. $1 says how the script knows that it is one.
 refuse_paxos() {
-    echo "$1: the paxos driver is removed. Do not change this cluster to openraft: the new timestamps can be equal to or lower than the timestamps that the paxos cluster issued. See https://github.com/prisma-risk/tsoracle/blob/main/docs/deployment.md#the-paxos-driver-is-removed" >&2
+    echo "$1: the paxos driver is removed. Do not change this cluster to another driver: the new timestamps can be equal to or lower than the timestamps that the paxos cluster issued. See https://github.com/prisma-risk/tsoracle/blob/main/docs/deployment.md#the-paxos-driver-is-removed" >&2
     exit 1
 }
+
+# The paxos driver kept its RocksDB directly in DATA_DIR, and CURRENT is a file of each RocksDB. The
+# openraft driver uses DATA_DIR/raft and the file driver does not use RocksDB. This check finds a
+# paxos release that gets another driver from a changed driver value or from the chart default.
+if [ -e "${DATA_DIR}/CURRENT" ]; then
+    refuse_paxos "${DATA_DIR} has the data of a paxos cluster"
+fi
 
 case "$DRIVER" in
 file)
@@ -56,12 +63,6 @@ file)
         $client_tls $common
     ;;
 openraft)
-    # The paxos driver kept its RocksDB directly in DATA_DIR, and CURRENT is a file of each RocksDB.
-    # The openraft driver uses DATA_DIR/raft and the file driver does not use RocksDB. This check
-    # finds a paxos release that gets openraft from a changed driver value or from the chart default.
-    if [ -e "${DATA_DIR}/CURRENT" ]; then
-        refuse_paxos "${DATA_DIR} has the data of a paxos cluster"
-    fi
     : "${REPLICAS:?REPLICAS must be set}"
     : "${STATEFULSET_NAME:?STATEFULSET_NAME must be set}"
     : "${PEER_SERVICE:?PEER_SERVICE must be set}"

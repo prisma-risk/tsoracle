@@ -61,7 +61,7 @@ fn not_compiled_in(driver: &str) -> anyhow::Error {
 
 /// The refusal of `serve paxos`. It names no other driver as a replacement: openraft on the same
 /// cluster starts with no record of the timestamps that the paxos cluster issued.
-const PAXOS_REMOVED: &str = "the paxos driver is removed. Do not change this cluster to openraft: the new timestamps can be equal to or lower than the timestamps that the paxos cluster issued. See https://github.com/prisma-risk/tsoracle/blob/main/docs/deployment.md#the-paxos-driver-is-removed";
+const PAXOS_REMOVED: &str = "the paxos driver is removed. Do not change this cluster to another driver: the new timestamps can be equal to or lower than the timestamps that the paxos cluster issued. See https://github.com/prisma-risk/tsoracle/blob/main/docs/deployment.md#the-paxos-driver-is-removed";
 
 /// Refuse a driver name that no `serve` subcommand has. The process exits as
 /// clap does for a usage error, but the message names the drivers that exist.
