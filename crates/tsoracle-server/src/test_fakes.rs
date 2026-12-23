@@ -243,7 +243,7 @@ impl ConsensusDriver for StallableDriver {
 }
 
 /// Kinds of [`ConsensusError`] a [`FaultyDriver`] injects, each mapped to the
-/// variant the real openraft/paxos drivers produce for the matching failure.
+/// variant the real drivers produce for the matching failure.
 #[derive(Clone, Copy, Debug)]
 pub enum FaultKind {
     /// `ConsensusError::NotLeader` — what drivers return when a

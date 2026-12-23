@@ -4,7 +4,7 @@ The one `failpoint!` macro shared across [tsoracle](https://github.com/prisma-ri
 
 ## Why it exists
 
-Four crates (`tsoracle-paxos-toolkit`, `tsoracle-openraft-toolkit`, `tsoracle-driver-file`, `tsoracle-server`) each carried a byte-identical wrapper macro that forwarded to `fail::fail_point!` under a `failpoints` feature and expanded to `()` otherwise. Every change to failpoint semantics had to be made N times, and the macro had even drifted in name (`fail_point!` vs `failpoint!`). This crate is the single home for that wrapper.
+Several crates (among them `tsoracle-openraft-toolkit`, `tsoracle-driver-file` and `tsoracle-server`) each carried a byte-identical wrapper macro that forwarded to `fail::fail_point!` under a `failpoints` feature and expanded to `()` otherwise. Every change to failpoint semantics had to be made N times, and the macro had even drifted in name (`fail_point!` vs `failpoint!`). This crate is the single home for that wrapper.
 
 ## What's in the box
 

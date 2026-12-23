@@ -27,11 +27,11 @@
 //! byte lets us evolve the wire format without an explicit migration when both
 //! sides of an upgrade run mixed versions briefly.
 //!
-//! The framing itself lives in the shared [`tsoracle_codec`] crate, re-used
-//! verbatim by the paxos toolkit. The version constants ([`MIN_READABLE_VERSION`],
-//! [`MAX_READABLE_VERSION`], [`BASELINE_WRITE_VERSION`]) and the runtime
-//! [`ActiveWriteVersion`] cell are owned here, so this toolkit's wire/on-disk
-//! format versions independently of the others.
+//! The framing itself lives in the shared [`tsoracle_codec`] crate. The version
+//! constants ([`MIN_READABLE_VERSION`], [`MAX_READABLE_VERSION`],
+//! [`BASELINE_WRITE_VERSION`]) and the runtime [`ActiveWriteVersion`] cell are
+//! owned here, so this toolkit's wire/on-disk format versions independently of
+//! the others.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};

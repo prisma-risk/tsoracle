@@ -27,5 +27,5 @@ If your service already runs an openraft for its own state, implement `OpenraftH
 
 ## Documentation
 
-- [`docs/consensus-integration.md`](https://github.com/prisma-risk/tsoracle/blob/main/docs/consensus-integration.md) — the `ConsensusDriver` trait reference, the "Choosing a driver" comparison (file vs openraft vs paxos), and the canonical worked example for the openraft side.
+- [`docs/consensus-integration.md`](https://github.com/prisma-risk/tsoracle/blob/main/docs/consensus-integration.md) — the `ConsensusDriver` trait reference, the "Choosing a driver" comparison (file vs openraft), and the canonical worked example for the openraft side.
 - [`tsoracle-openraft-toolkit`](https://crates.io/crates/tsoracle-openraft-toolkit) — the reusable openraft glue this crate is built on (RocksDB log store, `declare_raft_types_ext!` macro, lifecycle helpers).

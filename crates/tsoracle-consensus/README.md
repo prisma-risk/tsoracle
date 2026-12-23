@@ -27,7 +27,6 @@ If you want a ready-made driver rather than implementing one yourself:
 
 - [`tsoracle-driver-file`](https://crates.io/crates/tsoracle-driver-file) — single-node, fsync-durable.
 - [`tsoracle-driver-openraft`](https://crates.io/crates/tsoracle-driver-openraft) — HA via openraft.
-- [`tsoracle-driver-paxos`](https://crates.io/crates/tsoracle-driver-paxos) — HA via OmniPaxos.
 
 ## Feature flags
 

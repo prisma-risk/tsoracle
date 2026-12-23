@@ -48,10 +48,10 @@ use crate::server::{Server, ServerError};
 // has no fresh leadership event coming to re-drive it, so abandoning the fence
 // would strand the node `NotServing` indefinitely. Instead the loop retries
 // with capped exponential backoff and, on every backoff, concurrently watches
-// the leadership stream — so a genuine leadership change (which some drivers,
-// e.g. the paxos host, report as `TransientDriver` rather than `NotLeader`) is
-// observed and dispatched instead of spun past. The loop exits only on success,
-// a `NotLeader`/`Fenced` classification, a permanent fault, or an observed
+// the leadership stream — so a genuine leadership change (which a driver can
+// report as `TransientDriver` rather than `NotLeader`) is observed and
+// dispatched instead of spun past. The loop exits only on success, a
+// `NotLeader`/`Fenced` classification, a permanent fault, or an observed
 // leadership transition. Backoff grows exponentially from `FENCE_RETRY_BASE`,
 // capped at `FENCE_RETRY_CAP`.
 const FENCE_RETRY_BASE: Duration = Duration::from_millis(25);
@@ -92,8 +92,8 @@ fn warn_on_stuck_fence(transient_retries: u32) -> bool {
 /// production and fires only in a driver author's own test suite — turning a
 /// silent production trap into a loud test-time failure. `last_epoch` carries
 /// the highest epoch observed so far across the watch loop; `None` epochs
-/// (epoch-less paxos hints, `Unknown`) are a documented valid case and advance
-/// nothing.
+/// (hints from a driver with no epoch, `Unknown`) are a documented valid case and
+/// advance nothing.
 fn debug_assert_leader_state_contract(evt: &LeaderState, last_epoch: &mut Option<Epoch>) {
     let epoch = match evt {
         LeaderState::Leader { epoch } => Some(*epoch),
