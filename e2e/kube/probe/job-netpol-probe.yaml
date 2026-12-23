@@ -11,7 +11,7 @@
 #     ingress rule on `tso` has no `from:` clause).
 #
 # Issue #486. The chart's NetworkPolicy is rendered for any HA driver
-# (openraft|paxos) with `networkPolicy.enabled=true` (the default); PR #452
+# (openraft) with `networkPolicy.enabled=true` (the default); PR #452
 # introduced both the policy and a values default that keeps it on. kindnet's
 # bundled kube-network-policies sidecar enforces NetworkPolicy as of the kind
 # version helm/kind-action@v1.14.0 ships (v0.31.0), so no CNI swap is needed.

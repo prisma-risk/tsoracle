@@ -5,7 +5,7 @@ This document describes how the tsoracle project is governed. It is the canonica
 
 ## 1. Mission
 
-tsoracle is an Apache-2.0 timestamp oracle providing strictly monotonic, linearizable timestamps backed by pluggable consensus drivers (openraft, paxos). See [`README.md`](README.md) for the full value proposition.
+tsoracle is an Apache-2.0 timestamp oracle providing strictly monotonic, linearizable timestamps backed by pluggable consensus drivers (file, openraft). See [`README.md`](README.md) for the full value proposition.
 
 ## 2. Project structure
 

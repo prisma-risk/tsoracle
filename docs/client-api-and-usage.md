@@ -49,7 +49,7 @@ The ride-out loop is the same one `get_ts` uses (`crates/tsoracle-client/src/ret
 
 ### Driver support
 
-Dense sequences are a property of the consensus driver. The **file** and **openraft** drivers implement them today; the **OmniPaxos** driver is on the roadmap. A driver without dense support answers `GetSeq` with `UNIMPLEMENTED` (`"dense sequences are not supported by this consensus driver"`) — never a disguised `NOT_LEADER` that would send the client into a pointless election ride-out — so the limitation is diagnosable at the first call. `get_ts` is unaffected on every driver. See [Driver Comparison](driver-comparison.md) for the support matrix.
+Dense sequences are a property of the consensus driver. The **file** and **openraft** drivers implement them. A driver without dense support answers `GetSeq` with `UNIMPLEMENTED` (`"dense sequences are not supported by this consensus driver"`) — never a disguised `NOT_LEADER` that would send the client into a pointless election ride-out — so the limitation is diagnosable at the first call. `get_ts` is unaffected on every driver. See [Driver Comparison](driver-comparison.md) for the support matrix.
 
 ## Leader discovery and retries
 

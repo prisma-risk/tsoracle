@@ -14,11 +14,10 @@ name = "tsoracle"
 path = "src/main.rs"
 
 [features]
-default    = ["file", "openraft", "paxos"]
+default    = ["file", "openraft"]
 file       = ["tsoracle-standalone/file", "dep:tsoracle-driver-file"]
 stopped-state-export = ["tsoracle-driver-file?/stopped-state-export"]
 openraft   = ["tsoracle-standalone/openraft"]
-paxos      = ["tsoracle-standalone/paxos"]
 metrics    = [
     "dep:metrics-exporter-prometheus",
     "tsoracle-server/metrics",

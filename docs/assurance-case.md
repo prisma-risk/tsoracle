@@ -43,7 +43,7 @@ It is also the canonical answer to the OpenSSF Best Practices `assurance_case` c
 
 **Evidence**:
 
-- `stress-smoke` job in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) — mem, raft, paxos, and process topologies.
+- `stress-smoke` job in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) — mem, raft, and process topologies.
 - The `inject-violation` positive-control step in the stress lane must exit `1` to prove the supervisor still catches monotonicity breaks; the CI step fails the job if the detector does not fire.
 - [`.github/workflows/stress-nightly.yml`](../.github/workflows/stress-nightly.yml) — extended stress runs nightly.
 
@@ -55,7 +55,7 @@ It is also the canonical answer to the OpenSSF Best Practices `assurance_case` c
 
 - [`docs/failpoint-testing.md`](failpoint-testing.md) — the failpoint feature suite, run as `cargo test --workspace --features failpoints`.
 - [`docs/yieldpoint-testing.md`](yieldpoint-testing.md) — the yieldpoint feature suite for deterministic interleaving.
-- Recent regression tests anchored on this scaffolding: barrier-seq durable seed, snapshot publish TOCTOU, WatchGuard drop sync step-down, openraft graceful handoff, paxos lease generation wrap.
+- Recent regression tests anchored on this scaffolding: barrier-seq durable seed, snapshot publish TOCTOU, WatchGuard drop sync step-down, openraft graceful handoff.
 
 ### Argument 1.5: Decoder-path fuzzing
 
@@ -63,7 +63,7 @@ It is also the canonical answer to the OpenSSF Best Practices `assurance_case` c
 
 **Evidence**:
 
-- [`fuzz/fuzz_targets/`](../fuzz/fuzz_targets/) — 15 libFuzzer harnesses covering codec roundtrip, log entry decode, openraft entry/meta decode, paxos codec/log/meta-ballot/snapshot decode, proto request/response/leader-hint decode, record decode/roundtrip, snapshot payload decode, toolkit codec decode.
+- [`fuzz/fuzz_targets/`](../fuzz/fuzz_targets/) — 16 libFuzzer harnesses covering codec roundtrip, log entry decode, openraft entry/meta decode, proto request/response/leader-hint decode, record decode/roundtrip, snapshot payload decode, toolkit codec decode.
 - [`.github/workflows/fuzz-pr.yml`](../.github/workflows/fuzz-pr.yml) — per-PR fuzz lane.
 - [`.github/workflows/fuzz-nightly.yml`](../.github/workflows/fuzz-nightly.yml) — nightly fuzz lane (30 min per target).
 - Crashes auto-file as GitHub issues with the offending input.
@@ -74,11 +74,11 @@ It is also the canonical answer to the OpenSSF Best Practices `assurance_case` c
 
 ### Argument 2.1: Helm chart secure-by-default render guard
 
-**Sub-claim**: An operator who installs the default chart cannot accidentally deploy an HA cluster (openraft / paxos) with plaintext peer traffic.
+**Sub-claim**: An operator who installs the default chart cannot accidentally deploy an HA cluster (openraft) with plaintext peer traffic.
 
 **Evidence**:
 
-- [`deploy/charts/tsoracle/templates/_helpers.tpl`](../deploy/charts/tsoracle/templates/_helpers.tpl) contains a render-guard `fail` block that aborts `helm install` when `.Values.driver` is `openraft` or `paxos`, `tls.enabled` is `false`, and `tls.allowInsecurePeer` is unset.
+- [`deploy/charts/tsoracle/templates/_helpers.tpl`](../deploy/charts/tsoracle/templates/_helpers.tpl) contains a render-guard `fail` block that aborts `helm install` when `.Values.driver` is `openraft`, `tls.enabled` is `false`, and `tls.allowInsecurePeer` is unset.
 - [`deploy/charts/tsoracle/values.yaml`](../deploy/charts/tsoracle/values.yaml) — `tls.allowInsecurePeer` defaults to `false`.
 - The chart's `NOTES.txt` warns operators if `tls.allowInsecurePeer` is explicitly set to `true`.
 - The chart test suite under `deploy/charts/tsoracle/tests/` exercises both the secure-by-default render and the `allowInsecurePeer` opt-out paths.
@@ -109,7 +109,7 @@ It is also the canonical answer to the OpenSSF Best Practices `assurance_case` c
 **Evidence and action**:
 
 - Tracked at issue [#481](https://github.com/prisma-risk/tsoracle/issues/481).
-- Action: mirror the admin `AdminInsecureRoutable` guard for openraft `raft_addr` and paxos `peer_listen`, gated by an `--allow-insecure-peer` flag matching the chart's `tls.allowInsecurePeer` opt-out.
+- Action: mirror the admin `AdminInsecureRoutable` guard for openraft `raft_addr`, gated by an `--allow-insecure-peer` flag matching the chart's `tls.allowInsecurePeer` opt-out.
 - Until this lands, defense-in-depth is provided by the chart guard (Argument 2.1) and operator NetworkPolicy.
 
 ## How this document is maintained

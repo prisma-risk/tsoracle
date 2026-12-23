@@ -596,38 +596,62 @@ async fn admin_members_lists_the_bootstrap_node() {
     server.kill().await.unwrap();
 }
 
-/// A build without the paxos feature must reject `serve paxos` with the
-/// friendly "not included in this build" message, not a clap parse error.
+/// Each driver must be in the default feature set, so `cargo install tsoracle`
+/// gives a binary that runs all of them. The test reads the manifest: a build
+/// with `--all-features` cannot see a driver that left the default set.
+#[test]
+fn default_features_include_every_driver() {
+    let output = std::process::Command::new(env!("CARGO"))
+        .args([
+            "metadata",
+            "--no-deps",
+            "--offline",
+            "--format-version=1",
+            "--manifest-path",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "cargo metadata: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let package = metadata["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|package| package["name"] == env!("CARGO_PKG_NAME"))
+        .expect("cargo metadata lists this package");
+    assert_eq!(
+        package["features"]["default"],
+        serde_json::json!(["file", "openraft"])
+    );
+}
+
+/// `serve` must refuse a driver that does not exist, with a usage error that
+/// names the drivers that do. Paxos is the name to try: it was a driver, so
+/// scripts can still ask for it, and they pass its flags too.
+#[cfg(all(feature = "file", feature = "openraft"))]
 #[tokio::test]
-async fn serve_paxos_errors_when_feature_compiled_out() {
-    // CARGO_BIN_EXE_tsoracle points at the test build of the binary. The
-    // workspace default includes paxos, so this test only asserts the message
-    // shape when the feature is OFF; gate it accordingly.
-    #[cfg(not(feature = "paxos"))]
-    {
-        let exe = env!("CARGO_BIN_EXE_tsoracle");
-        let output = tokio::process::Command::new(exe)
-            .args([
-                "serve",
-                "paxos",
-                "--node-id",
-                "1",
-                "--peer-listen",
-                "127.0.0.1:0",
-                "--peers",
-                "1=127.0.0.1:1",
-                "--tso-peers",
-                "1=127.0.0.1:2",
-                "--data-dir",
-                "/tmp/x",
-            ])
-            .output()
-            .await
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("does not include the paxos driver"),
-            "stderr: {stderr}"
-        );
-    }
+async fn serve_paxos_is_refused_and_names_the_drivers() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_tsoracle"))
+        .current_dir(dir.path())
+        .args(["serve", "paxos", "--node-id", "1", "--data-dir", "data"])
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
+    assert!(
+        stderr.contains("unknown driver 'paxos'; available drivers: file, openraft"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        0,
+        "a refused driver must not touch the disk"
+    );
 }

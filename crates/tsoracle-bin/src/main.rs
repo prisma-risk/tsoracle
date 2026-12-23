@@ -21,7 +21,7 @@
 //  limitations under the License.
 //
 
-//! The `tsoracle` CLI: `serve file|openraft|paxos` and `init`.
+//! The `tsoracle` CLI: `serve file|openraft` and `init`.
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 mod cli;
@@ -30,7 +30,8 @@ mod cli;
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser};
 use cli::{Cli, Cmd, CommonServeArgs, ServeCmd};
 use tracing_subscriber::EnvFilter;
 use tsoracle_server::Server;
@@ -39,34 +40,41 @@ use tsoracle_standalone::{DriverConfig, Standalone};
 #[cfg(feature = "openraft")]
 use tsoracle_standalone::admin_proto::{AdminErrorKind, ChangeResponse};
 
-/// Drivers compiled into this build, for the friendly "not included" message.
-#[cfg(any(
-    not(feature = "file"),
-    not(feature = "openraft"),
-    not(feature = "paxos")
-))]
+/// Drivers compiled into this build, for the messages that refuse a driver.
 fn available_drivers() -> &'static [&'static str] {
     &[
         #[cfg(feature = "file")]
         "file",
         #[cfg(feature = "openraft")]
         "openraft",
-        #[cfg(feature = "paxos")]
-        "paxos",
     ]
 }
 
-#[cfg(any(
-    not(feature = "file"),
-    not(feature = "openraft"),
-    not(feature = "paxos")
-))]
+#[cfg(any(not(feature = "file"), not(feature = "openraft")))]
 fn not_compiled_in(driver: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "this build does not include the {driver} driver; rebuild with `--features {driver}`. \
          available drivers: {}",
         available_drivers().join(", ")
     )
+}
+
+/// Refuse a driver name that no `serve` subcommand has. The process exits as
+/// clap does for a usage error, but the message names the drivers that exist.
+fn unknown_driver(words: &[std::ffi::OsString]) -> ! {
+    let driver = words
+        .first()
+        .map(|word| word.to_string_lossy())
+        .unwrap_or_default();
+    Cli::command()
+        .error(
+            ErrorKind::InvalidSubcommand,
+            format!(
+                "unknown driver '{driver}'; available drivers: {}",
+                available_drivers().join(", ")
+            ),
+        )
+        .exit()
 }
 
 #[tokio::main]
@@ -156,33 +164,7 @@ async fn dispatch_serve(serve: ServeCmd) -> Result<()> {
                 Err(not_compiled_in("openraft"))
             }
         }
-        ServeCmd::Paxos(args) => {
-            #[cfg(feature = "paxos")]
-            {
-                let cfg = DriverConfig::Paxos(tsoracle_standalone::PaxosConfig {
-                    node_id: args.node_id,
-                    peer_listen: args.peer_listen,
-                    peers: tsoracle_standalone::parse_peer_map(&args.peers)
-                        .map_err(anyhow::Error::msg)?,
-                    tso_peers: tsoracle_standalone::parse_peer_map(&args.tso_peers)
-                        .map_err(anyhow::Error::msg)?,
-                    data_dir: args.data_dir,
-                    tick_interval: args.tick_interval,
-                    peer_tls: peer_tls_config(
-                        args.peer_tls_cert,
-                        args.peer_tls_key,
-                        args.peer_tls_ca,
-                    )?,
-                    allow_insecure_peer: args.allow_insecure_peer,
-                });
-                run_serve(args.common, cfg).await
-            }
-            #[cfg(not(feature = "paxos"))]
-            {
-                let _ = args;
-                Err(not_compiled_in("paxos"))
-            }
-        }
+        ServeCmd::Unknown(words) => unknown_driver(&words),
     }
 }
 
@@ -289,7 +271,7 @@ fn install_metrics_exporter(common: &CommonServeArgs) -> Result<()> {
 }
 
 /// Assemble the peer `PeerTlsConfig` from the all-or-nothing flag trio.
-#[cfg(any(feature = "openraft", feature = "paxos"))]
+#[cfg(feature = "openraft")]
 fn peer_tls_config(
     cert: Option<std::path::PathBuf>,
     key: Option<std::path::PathBuf>,

@@ -1,7 +1,7 @@
 {
   "repo_notes": [
     {
-      "content": "tsoracle is a distributed timestamp oracle (TSO) for Rust. It hands out 64-bit strictly-monotonic integer timestamps over gRPC, with a pluggable consensus surface (`ConsensusDriver`). The repository is a Cargo workspace; treat each crate under `crates/` as a separate layer of the architecture. The canonical reading order for the system, top-down, is: `tsoracle-proto` (wire format) → `tsoracle-codec` (versioned `[SCHEMA_VERSION|postcard]` envelope used by every persisted/replicated payload) → `tsoracle-core` (sync window allocator) → `tsoracle-consensus` (driver trait) → `tsoracle-driver-file`, `tsoracle-driver-openraft`, and `tsoracle-driver-paxos` (concrete drivers) → `tsoracle-openraft-toolkit` and `tsoracle-paxos-toolkit` (envelope-pattern helpers for each replication library) → `tsoracle-server` (async tonic server, leader-watch, failover fence) → `tsoracle-server-testkit` (in-tree helpers used by server-side tests across crates) → `tsoracle-client` (leader discovery, request coalescing, reconnection, ride-out election) → `tsoracle-standalone` (driver bootstrap and peer transport that the CLI is built on) → `tsoracle-bin` (the standalone `tsoracle` CLI with `serve {file|openraft|paxos}`, `init`, and `admin` subcommands) → `tsoracle-tests` (cross-crate integration/stress harness). The two utility crates `tsoracle-failpoint` (sync injection) and `tsoracle-yieldpoint` (async injection) are dev-time test infrastructure used throughout the workspace."
+      "content": "tsoracle is a distributed timestamp oracle (TSO) for Rust. It hands out 64-bit strictly-monotonic integer timestamps over gRPC, with a pluggable consensus surface (`ConsensusDriver`). The repository is a Cargo workspace; treat each crate under `crates/` as a separate layer of the architecture. The canonical reading order for the system, top-down, is: `tsoracle-proto` (wire format) → `tsoracle-codec` (versioned `[SCHEMA_VERSION|postcard]` envelope used by every persisted/replicated payload) → `tsoracle-core` (sync window allocator) → `tsoracle-consensus` (driver trait) → `tsoracle-driver-file` and `tsoracle-driver-openraft` (concrete drivers) → `tsoracle-openraft-toolkit` (envelope-pattern helpers for openraft) → `tsoracle-server` (async tonic server, leader-watch, failover fence) → `tsoracle-server-testkit` (in-tree helpers used by server-side tests across crates) → `tsoracle-client` (leader discovery, request coalescing, reconnection, ride-out election) → `tsoracle-standalone` (driver bootstrap and peer transport that the CLI is built on) → `tsoracle-bin` (the standalone `tsoracle` CLI with `serve {file|openraft}`, `init`, and `admin` subcommands) → `tsoracle-tests` (cross-crate integration/stress harness). The two utility crates `tsoracle-failpoint` (sync injection) and `tsoracle-yieldpoint` (async injection) are dev-time test infrastructure used throughout the workspace."
     },
     {
       "content": "The maintainer-curated prose documentation in `docs/*.md` is the source of truth for *what to document and how to frame it*. Each file there corresponds to one wiki page in the `pages` list below; prefer quoting and structurally mirroring those docs over re-deriving topics from code. The current set is: `docs/overview.md`, `docs/getting-started.md`, `docs/architecture-deep-dive.md`, `docs/the-allocator.md`, `docs/performance-critical-path.md`, `docs/consensus-integration.md`, `docs/driver-comparison.md`, `docs/client-api-and-usage.md`, `docs/the-client-driver.md`, `docs/operations.md`, `docs/deployment.md`, `docs/format-migration-upgrade.md`, `docs/kubernetes-e2e.md`, `docs/stress-testing.md`, `docs/failpoint-testing.md`, `docs/yieldpoint-testing.md`, `docs/testing-and-examples.md`, `docs/key-subsystems.md`."
@@ -16,7 +16,7 @@
       "content": "tsoracle is explicitly not a clock-synchronization system, not a consensus implementation (it consumes one through `ConsensusDriver`), and not a partitioned/multi-shard TSO (one instance issues one monotonic sequence). When the wiki is tempted to compare tsoracle to Spanner TrueTime, HLCs, UUIDv7, or sharded sequencers, frame those as things that should be *layered over* tsoracle rather than expected inside it. The 'What this is, and is not' section of `docs/overview.md` is the authoritative one-paragraph framing for these comparisons; keep the wiki's wording aligned with it rather than re-deriving the boundary."
     },
     {
-      "content": "Examples under `examples/` are pedagogical and each is its own crate. The current set is `embedded-server`, `failover-demo`, `metrics-prometheus`, `openraft-standalone`, `openraft-piggyback`, `paxos-standalone`, `paxos-piggyback`, `paxos-embedded`, and `tls-mtls`. They are the best entry point for readers who want runnable code. Each replicated driver ships in two patterns: 'standalone' = the driver runs its own dedicated consensus instance for tsoracle alone, and 'piggyback' = the host service's existing consensus carries both its own `AppData` and tsoracle's `HighWaterCommand` on a single log/state machine, with one snapshot covering both halves. The toolkit crates `tsoracle-openraft-toolkit` and `tsoracle-paxos-toolkit` are what make the piggyback pattern ergonomic for each library. `paxos-embedded` is the in-process pedagogical analogue of `failover-demo` for the paxos driver. `tls-mtls` demonstrates server-and-client TLS/mTLS in isolation. The driver bootstrap and peer transport plumbing the standalone examples used to inline now lives in `tsoracle-standalone`; the standalone examples and the `tsoracle` CLI both consume it."
+      "content": "Examples under `examples/` are pedagogical and each is its own crate. The current set is `embedded-server`, `failover-demo`, `metrics-prometheus`, `openraft-standalone`, `openraft-piggyback`, and `tls-mtls`. They are the best entry point for readers who want runnable code. The openraft driver ships in two patterns: 'standalone' = the driver runs its own dedicated consensus instance for tsoracle alone, and 'piggyback' = the host service's existing consensus carries both its own `AppData` and tsoracle's `HighWaterCommand` on a single log/state machine, with one snapshot covering both halves. The toolkit crate `tsoracle-openraft-toolkit` is what makes the piggyback pattern ergonomic. `tls-mtls` demonstrates server-and-client TLS/mTLS in isolation. The driver bootstrap and peer transport plumbing the standalone example used to inline now lives in `tsoracle-standalone`; the standalone example and the `tsoracle` CLI both consume it."
     },
     {
       "content": "Stylistic guidance for generated prose: do not hard-wrap markdown paragraphs (write each paragraph/bullet as one long line); use descriptive identifier names when paraphrasing code (`driver`, `listener`, `dir` — never single-letter stand-ins for nouns); never include AI-attribution trailers, 'Generated with' notices, or references to internal agent skills/plans. Do not invent file paths or APIs — if a symbol can't be located in `crates/*/src/` or the public docs, omit it rather than guessing. When citing where a feature lives, prefer crate paths (`crates/tsoracle-server/src/`) over commit hashes — commits churn, crate boundaries are stable."
@@ -76,10 +76,10 @@
     {
       "title": "Standalone Bootstrap",
       "parent": "Architecture Deep Dive",
-      "purpose": "Document `tsoracle-standalone`: the crate that owns per-driver bootstrap, peer transport, peer mTLS, and graceful shutdown wiring. It turns a `DriverConfig` (one of `FileConfig` / `OpenraftConfig` / `PaxosConfig`) into a constructed, running `Arc<dyn ConsensusDriver>` together with the bound-and-spawned peer transport task. This is what the `tsoracle` CLI is built on, and the layer to reach for when a downstream binary wants the CLI's driver bootstrap without re-implementing the plumbing.",
+      "purpose": "Document `tsoracle-standalone`: the crate that owns per-driver bootstrap, peer transport, peer mTLS, and graceful shutdown wiring. It turns a `DriverConfig` (one of `FileConfig` / `OpenraftConfig`) into a constructed, running `Arc<dyn ConsensusDriver>` together with the bound-and-spawned peer transport task. This is what the `tsoracle` CLI is built on, and the layer to reach for when a downstream binary wants the CLI's driver bootstrap without re-implementing the plumbing.",
       "page_notes": [
         {
-          "content": "Source: `crates/tsoracle-standalone/src/` and its `README.md`. Public surface: `build()`, the `Standalone` struct (driver, `take_drain()` for driver-specific pre-shutdown such as openraft leadership handoff, `shutdown()` for the peer transport), the per-driver `*Config` types, `MemberAddr`, `PeerTlsConfig`, `RaftTuning`, and `parse_peer_map`. The crate is gated by per-driver feature flags (`file`, `openraft`, `paxos`, all on by default)."
+          "content": "Source: `crates/tsoracle-standalone/src/` and its `README.md`. Public surface: `build()`, the `Standalone` struct (driver, `take_drain()` for driver-specific pre-shutdown such as openraft leadership handoff, `shutdown()` for the peer transport), the per-driver `*Config` types, `MemberAddr`, `PeerTlsConfig`, `RaftTuning`, and `parse_peer_map`. The crate is gated by per-driver feature flags (`file` and `openraft`, both on by default)."
         }
       ]
     },
@@ -88,14 +88,14 @@
       "purpose": "Document the `ConsensusDriver` trait surface in `tsoracle-consensus` — what a driver must guarantee (durable, linearizable advances of the high-water mark; leader identity with a monotone-per-node epoch), and the contract for `HighWaterCommand`. This is the page a user reads when they want to back tsoracle with a consensus system other than the three we ship.",
       "page_notes": [
         {
-          "content": "Source of truth: `docs/consensus-integration.md`. Trait definition lives in `crates/tsoracle-consensus/src/`. The doc's section headings are `leadership_events`, `load_high_water`, `persist_high_water`, `Choosing a driver`, `Worked example: openraft`, and `Single-leader requirement` — preserve them. List the three shipped drivers (file, openraft, paxos) as cross-links to their child pages; do not duplicate their content here."
+          "content": "Source of truth: `docs/consensus-integration.md`. Trait definition lives in `crates/tsoracle-consensus/src/`. The doc's section headings are `leadership_events`, `load_high_water`, `persist_high_water`, `Choosing a driver`, `Worked example: openraft`, and `Single-leader requirement` — preserve them. List the two shipped drivers (file, openraft) as cross-links to their child pages; do not duplicate their content here."
         }
       ]
     },
     {
       "title": "Driver Comparison",
       "parent": "Consensus Integration",
-      "purpose": "Side-by-side comparison of the three first-party drivers (`file`, `openraft`, `paxos`): the operator-facing capability matrix (HA, peer mTLS, dynamic membership, graceful handoff, snapshot mechanism, format-migration support), and the contributor-facing implementation comparison (where each feature lives in the corresponding crate). Read this before picking a driver or before tracing how feature X is implemented across drivers.",
+      "purpose": "Side-by-side comparison of the two first-party drivers (`file`, `openraft`): the operator-facing capability matrix (HA, peer mTLS, dynamic membership, graceful handoff, snapshot mechanism, format-migration support), and the contributor-facing implementation comparison (where each feature lives in the corresponding crate). Read this before picking a driver or before tracing how feature X is implemented across drivers.",
       "page_notes": [
         {
           "content": "Source of truth: `docs/driver-comparison.md`. The doc is structured in two parts — 'Operator-facing comparison' (capability matrix) then 'Contributor-facing comparison' (where the code lives). Keep that two-part structure. Do not duplicate the trait contract here — defer to the parent Consensus Integration page."
@@ -128,7 +128,7 @@
     {
       "title": "Dynamic Membership",
       "parent": "Openraft Driver",
-      "purpose": "Document the runtime dynamic-membership surface for the openraft driver: the gRPC `AdminService` (its own listen port, separate from the data-plane and peer ports), optional admin mTLS via `AdminTlsConfig`, and the `tsoracle admin` subcommands — `members`, `add-learner`, `promote`, `remove`, and `activate-format` (the format-version activation gate). Cover the three-address `add-learner` form (raft address, service endpoint, admin endpoint), expected exit codes, and what each command does at the raft layer. The paxos and file drivers return `AdminError::Unsupported`; this page is openraft-only.",
+      "purpose": "Document the runtime dynamic-membership surface for the openraft driver: the gRPC `AdminService` (its own listen port, separate from the data-plane and peer ports), optional admin mTLS via `AdminTlsConfig`, and the `tsoracle admin` subcommands — `members`, `add-learner`, `promote`, `remove`, and `activate-format` (the format-version activation gate). Cover the three-address `add-learner` form (raft address, service endpoint, admin endpoint), expected exit codes, and what each command does at the raft layer. The file driver returns `AdminError::Unsupported`; this page is openraft-only.",
       "page_notes": [
         {
           "content": "Source: the `tsoracle admin` clap surface in `crates/tsoracle-bin/src/cli.rs`, the `AdminService` implementation in `crates/tsoracle-server/src/`, and the openraft driver's admin handlers in `crates/tsoracle-driver-openraft/src/`. The `activate-format` command is the operator-facing trigger described in the Format Migration & Upgrade page; cross-link there for the staged-rollout context rather than duplicating it."
@@ -142,26 +142,6 @@
       "page_notes": [
         {
           "content": "Source: `crates/tsoracle-openraft-toolkit/src/`. Runnable reference: `examples/openraft-piggyback`. Be explicit about the trade-off vs. the standalone pattern: one log/snapshot instead of two, at the cost of coupling tsoracle's availability to the host's raft."
-        }
-      ]
-    },
-    {
-      "title": "Paxos Driver",
-      "parent": "Consensus Integration",
-      "purpose": "Document `tsoracle-driver-paxos`: the second replicated `ConsensusDriver`, backed by OmniPaxos via `tsoracle-paxos-toolkit`. Cover the `PaxosHighWaterHost` trait, the turnkey `StandaloneHost` impl (for services that don't already run their own OmniPaxos), the `Epoch ↔ Ballot` encoding (`config_id`/`n`/`pid` packed into a 128-bit `Epoch`), the linearizable-read barrier synced with OmniPaxos's `accepted_idx`, and `SnapshotPolicy` (disabled / every-N-decisions / callback). Members are fixed at startup (no dynamic membership today).",
-      "page_notes": [
-        {
-          "content": "Source: `crates/tsoracle-driver-paxos/src/`. Runnable reference: `examples/paxos-standalone` (multi-process), with `examples/paxos-embedded` as the in-process pedagogical version. The driver bootstrap and tonic peer transport live in `tsoracle-standalone` — cross-link rather than duplicate."
-        }
-      ]
-    },
-    {
-      "title": "Paxos Toolkit — envelope pattern",
-      "parent": "Consensus Integration",
-      "purpose": "Document `tsoracle-paxos-toolkit`: the reusable OmniPaxos glue (RocksDB-backed `OmniPaxosStorage`, the `MessageSink` network trait, the toolkit codec, lifecycle helpers) that `tsoracle-driver-paxos` is built on. This is the layer a host service uses when it already runs its own OmniPaxos and wants to piggyback tsoracle's `HighWaterCommand` onto the same log.",
-      "page_notes": [
-        {
-          "content": "Source: `crates/tsoracle-paxos-toolkit/src/`. Runnable reference: `examples/paxos-piggyback`. Mirror the structure of the Openraft Toolkit page (same standalone-vs-piggyback trade-off framing)."
         }
       ]
     },
@@ -199,14 +179,14 @@
       "purpose": "Document the failover fence in `tsoracle-server`: the mechanism that guarantees no two leaders can issue overlapping timestamps across a leadership change. Explain the leader-watch loop, the role of the consensus driver's leader-epoch signal, the single-writer leader-state contract, and why the fence is the linchpin of the strict-monotonicity invariant across failover.",
       "page_notes": [
         {
-          "content": "Source: `crates/tsoracle-server/src/`. The pedagogical reference is `examples/failover-demo` (openraft side) and `examples/paxos-embedded` (paxos side), both of which simulate leadership changes in-process to show the fence keeping timestamps monotonic. `docs/key-subsystems.md` documents the leader-watch pipeline, the failover fence, and the leader-hint trailer as separate sections — keep that structure."
+          "content": "Source: `crates/tsoracle-server/src/`. The pedagogical reference is `examples/failover-demo`, which simulates leadership changes in-process to show the fence keeping timestamps monotonic. `docs/key-subsystems.md` documents the leader-watch pipeline, the failover fence, and the leader-hint trailer as separate sections — keep that structure."
         }
       ]
     },
     {
       "title": "TLS and mTLS",
       "parent": "Server",
-      "purpose": "Document TLS and mTLS transport configuration end-to-end: client TLS to the data-plane gRPC port, server-side TLS termination, peer mTLS on the consensus transport (openraft raft port and paxos peer port, configured via `PeerTlsConfig`) including the secure-by-default Helm render that fails closed when HA is requested without TLS, and admin mTLS on the openraft admin port (via `AdminTlsConfig`). Cover how identities are provided (file paths vs. in-memory bytes) and what verification mode applies at each layer.",
+      "purpose": "Document TLS and mTLS transport configuration end-to-end: client TLS to the data-plane gRPC port, server-side TLS termination, peer mTLS on the consensus transport (the openraft raft port, configured via `PeerTlsConfig`) including the secure-by-default Helm render that fails closed when HA is requested without TLS, and admin mTLS on the openraft admin port (via `AdminTlsConfig`). Cover how identities are provided (file paths vs. in-memory bytes) and what verification mode applies at each layer.",
       "page_notes": [
         {
           "content": "Source: `crates/tsoracle-server/src/`, `crates/tsoracle-client/src/`, and `crates/tsoracle-standalone/src/peer_tls.rs` + `admin_tls.rs`. The runnable reference is `examples/tls-mtls`. Document only what the public builder API exposes — do not infer flags that don't exist."
@@ -215,7 +195,7 @@
     },
     {
       "title": "Operations",
-      "purpose": "Operator-facing guide: deployment topologies (single-node-with-fsync, replicated-with-openraft, replicated-with-paxos), state directory layout, fsync cost characteristics, sizing knobs (`window_ahead`, `failover_advance`), advertised endpoints in multi-node deployments, leader handoff behavior under network partitions, client retry behavior, TLS termination, and what to monitor.",
+      "purpose": "Operator-facing guide: deployment topologies (single-node-with-fsync, replicated-with-openraft), state directory layout, fsync cost characteristics, sizing knobs (`window_ahead`, `failover_advance`), advertised endpoints in multi-node deployments, leader handoff behavior under network partitions, client retry behavior, TLS termination, and what to monitor.",
       "page_notes": [
         {
           "content": "Source of truth: `docs/operations.md`. The doc's section headings (`Sizing window_ahead`, `Sizing failover_advance`, `Monitoring hooks`, `Advertised endpoints in multi-node deployments`, `Deployment topologies`, `Client retry behavior`, `TLS termination`) should appear as subsections. Cross-link to Metrics for the observability story, Deployment for Helm/image specifics, and Format Migration & Upgrade for the openraft upgrade runbook."
@@ -235,7 +215,7 @@
     {
       "title": "Deployment",
       "parent": "Operations",
-      "purpose": "Document the published container image and Helm chart: where the images are hosted, the Helm chart at `deploy/charts/tsoracle`, the values reference (driver selection, peer mTLS knobs, replica count, storage class), the secure-by-default render behavior (HA without TLS fails closed unless `tls.allowInsecurePeer=true`), the included NetworkPolicy (Ingress-only — the chart does not lock down Egress because that would break peer dialing), and supported topologies (single-node, openraft HA, paxos HA).",
+      "purpose": "Document the published container image and Helm chart: where the images are hosted, the Helm chart at `deploy/charts/tsoracle`, the values reference (driver selection, peer mTLS knobs, replica count, storage class), the secure-by-default render behavior (HA without TLS fails closed unless `tls.allowInsecurePeer=true`), the included NetworkPolicy (Ingress-only — the chart does not lock down Egress because that would break peer dialing), and supported topologies (single-node, openraft HA).",
       "page_notes": [
         {
           "content": "Source of truth: `docs/deployment.md`. Chart files under `deploy/charts/tsoracle/`. Container build is `deploy/Dockerfile` + `deploy/entrypoint.sh`. Cover the values that the chart exposes — do not enumerate every template file."
@@ -245,7 +225,7 @@
     {
       "title": "Format Migration and Upgrade",
       "parent": "Operations",
-      "purpose": "Document the openraft-driver zero-downtime format-migration story: the four version concepts (`MIN_READABLE_VERSION`, `MAX_READABLE_VERSION`, the active write version, `BASELINE_WRITE_VERSION`), the symmetric per-version codec (up- and down-convert with a fail-loud `NotRepresentable`), the all-members capability gate, the apply-keyed activation flip via `ApplyOutcome::FormatActivated/Noop/TargetOutOfRange`, the additive `format_version` wire field, and the four-stage rollout runbook (image bump → broaden read range → activate via `tsoracle admin activate-format` → finalize). The paxos and file drivers use stop-the-world version bumps and are out of scope for this page.",
+      "purpose": "Document the openraft-driver zero-downtime format-migration story: the four version concepts (`MIN_READABLE_VERSION`, `MAX_READABLE_VERSION`, the active write version, `BASELINE_WRITE_VERSION`), the symmetric per-version codec (up- and down-convert with a fail-loud `NotRepresentable`), the all-members capability gate, the apply-keyed activation flip via `ApplyOutcome::FormatActivated/Noop/TargetOutOfRange`, the additive `format_version` wire field, and the four-stage rollout runbook (image bump → broaden read range → activate via `tsoracle admin activate-format` → finalize). The file driver uses a stop-the-world version bump and is out of scope for this page.",
       "page_notes": [
         {
           "content": "Source of truth: `docs/format-migration-upgrade.md`. The runbook is openraft-only by design — when describing it, do not generalize to the other drivers."
@@ -264,7 +244,7 @@
     {
       "title": "Stress Testing",
       "parent": "Testing",
-      "purpose": "Document the stress harness: single-process and multi-process raft/paxos topologies, what invariants it asserts (notably strict monotonicity under churn, with monotonicity-hard tolerance bands), and how to run it locally.",
+      "purpose": "Document the stress harness: single-process and multi-process raft topologies, what invariants it asserts (notably strict monotonicity under churn, with monotonicity-hard tolerance bands), and how to run it locally.",
       "page_notes": [
         {
           "content": "Source of truth: `docs/stress-testing.md`. Harness code lives under `crates/tsoracle-tests/`."
@@ -313,10 +293,10 @@
     },
     {
       "title": "Examples",
-      "purpose": "Index of the runnable examples under `examples/`, each its own crate. Cover all nine — `embedded-server`, `failover-demo`, `metrics-prometheus`, `openraft-standalone`, `openraft-piggyback`, `paxos-standalone`, `paxos-piggyback`, `paxos-embedded`, `tls-mtls` — with one short paragraph each on what the example demonstrates and the command to run it (`cargo run -p example-<name>`).",
+      "purpose": "Index of the runnable examples under `examples/`, each its own crate. Cover all six — `embedded-server`, `failover-demo`, `metrics-prometheus`, `openraft-standalone`, `openraft-piggyback`, `tls-mtls` — with one short paragraph each on what the example demonstrates and the command to run it (`cargo run -p example-<name>`).",
       "page_notes": [
         {
-          "content": "Be explicit about which examples are pedagogical (in-process, single-binary, designed to teach) vs. HA-shaped (multi-process, closer to a real deployment). `failover-demo`, `paxos-embedded`, and `openraft-piggyback`/`paxos-piggyback` are in-process; `openraft-standalone` and `paxos-standalone` are the multi-process ones. `tls-mtls` is a focused server+client TLS/mTLS demo. The standalone examples consume `tsoracle-standalone` for their driver bootstrap and peer transport — they no longer inline that plumbing."
+          "content": "Be explicit about which examples are pedagogical (in-process, single-binary, designed to teach) vs. HA-shaped (multi-process, closer to a real deployment). `failover-demo` and `openraft-piggyback` are in-process; `openraft-standalone` is the multi-process one. `tls-mtls` is a focused server+client TLS/mTLS demo. The standalone example consumes `tsoracle-standalone` for its driver bootstrap and peer transport."
         }
       ]
     }

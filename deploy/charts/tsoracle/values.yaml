@@ -1,7 +1,7 @@
-driver: openraft            # file | openraft | paxos
+driver: openraft            # file | openraft
 replicas: 3                 # ignored (forced to 1) when driver=file
 image:
-  repository: ghcr.io/prisma-risk/tsoracle   # use ...-openraft/-paxos/-file for a lean image
+  repository: ghcr.io/prisma-risk/tsoracle   # use ...-openraft/-file for a lean image
   tag: ""                   # defaults to .Chart.AppVersion
   pullPolicy: IfNotPresent
 ports:

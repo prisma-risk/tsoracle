@@ -4,12 +4,12 @@
 
 ## Why a kind lane at all
 
-The existing test suite already covers consensus correctness far better than a real cluster ever could. Turmoil [deterministic simulation](testing-and-examples.md) drives the real gRPC server and client over a simulated network and clock, so leader churn, fence retries, and window-extension races replay byte-for-byte from a seed. The [stress harness](stress-testing.md) runs four topologies — `mem`, `raft`, `paxos`, `process` — under sustained load while a programmable nemesis injects faults and four invariants (global monotonicity, batch ordering, failover-fence freshness, liveness) are checked in real time.
+The existing test suite already covers consensus correctness far better than a real cluster ever could. Turmoil [deterministic simulation](testing-and-examples.md) drives the real gRPC server and client over a simulated network and clock, so leader churn, fence retries, and window-extension races replay byte-for-byte from a seed. The [stress harness](stress-testing.md) runs three topologies — `mem`, `raft`, `process` — under sustained load while a programmable nemesis injects faults and four invariants (global monotonicity, batch ordering, failover-fence freshness, liveness) are checked in real time.
 
 What none of those reach is the **deployment envelope**: the layer between "the process is correct" and "N real processes come up, find each other over a real network, and survive Kubernetes lifecycle events." Concretely, the gaps are:
 
 - The `process` topology is **single-node**. Its doc comment is explicit: `tsoracle serve` is single-node, and `StressConfig::validate` rejects `nodes != 1`. It SIGKILLs and respawns one child to exercise the file driver's persisted high-water across crashes. It never runs a multi-process cluster.
-- The `raft` and `paxos` topologies are multi-node but share an in-process `MemNetwork`. There are no sockets, no TCP, no DNS, no real peer transport between separate OS processes.
+- The `raft` topology is multi-node but shares an in-process `MemNetwork`. There are no sockets, no TCP, no DNS, no real peer transport between separate OS processes.
 - Kubernetes lifecycle is still outside the normal unit and deterministic-simulation envelope. The multi-node examples now use the same SIGINT/SIGTERM-aware `shutdown_signal()` helper as the stock binary, but only a real container lane validates that Kubernetes termination, readiness, DNS, and PVC behavior compose correctly.
 
 A kind ("Kubernetes IN Docker") lane fills exactly this envelope and nothing below it.
@@ -30,7 +30,7 @@ Out of scope (already covered, cheaper and deterministic elsewhere):
 
 - Allocator monotonicity, fence freshness, consensus safety/liveness at the protocol level.
 - Single-node crash/respawn against the file driver (that is the `process` topology's job).
-- Leader-churn and partition-heal cycles at the protocol level (turmoil + `raft`/`paxos` topologies).
+- Leader-churn and partition-heal cycles at the protocol level (turmoil + the `raft` topology).
 
 ## Concrete defects only this lane can catch
 

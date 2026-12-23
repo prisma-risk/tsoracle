@@ -2,7 +2,7 @@
 
 Asserts that the chart's NetworkPolicy (introduced in PR #452) actually applies at runtime: the `peer` consensus port must be DENIED to any source outside the StatefulSet's labels, and the `tso` client port must be ALLOWED to everyone. Issue #486.
 
-The chart's NetworkPolicy renders for any HA driver (`openraft` or `paxos`) when `networkPolicy.enabled` is true (the chart default). Its `from:` clause keys on `app.kubernetes.io/name=tsoracle` + `app.kubernetes.io/instance=<release>`, so a pod with a different name or in a different namespace satisfies neither — exactly the negative test we want.
+The chart's NetworkPolicy renders for the HA driver (`openraft`) when `networkPolicy.enabled` is true (the chart default). Its `from:` clause keys on `app.kubernetes.io/name=tsoracle` + `app.kubernetes.io/instance=<release>`, so a pod with a different name or in a different namespace satisfies neither — exactly the negative test we want.
 
 `run-netpol-probe.sh` applies `job-netpol-probe.yaml` into a *separate* namespace (passed as `PROBE_NAMESPACE`) with `app.kubernetes.io/name: tsoracle-netpol-probe` labels and a small busybox-`nc` script that:
 

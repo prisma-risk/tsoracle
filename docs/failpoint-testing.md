@@ -10,7 +10,7 @@ Add a failpoint when an invariant only manifests under a timing window or a part
 
 ## Feature gating
 
-Four crates currently opt in via a per-crate `failpoints` Cargo feature: `tsoracle-driver-file`, `tsoracle-server`, `tsoracle-openraft-toolkit`, and `tsoracle-paxos-toolkit`. Each per-crate feature forwards to `tsoracle-failpoint/failpoints` (`failpoints = ["tsoracle-failpoint/failpoints"]`), the single crate that owns the macro and the `fail` dependency. The feature is off by default. Run the failpoint suite with:
+Three crates currently opt in via a per-crate `failpoints` Cargo feature: `tsoracle-driver-file`, `tsoracle-server`, and `tsoracle-openraft-toolkit`. Each per-crate feature forwards to `tsoracle-failpoint/failpoints` (`failpoints = ["tsoracle-failpoint/failpoints"]`), the single crate that owns the macro and the `fail` dependency. The feature is off by default. Run the failpoint suite with:
 
     make test-failpoints
 

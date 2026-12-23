@@ -273,6 +273,10 @@ impl RaftTopology {
     }
 }
 
+/// Wait until every node knows the leader and has every voter in its membership.
+///
+/// The leader knows both first. openraft sets no election deadline on a node whose own log has no
+/// membership yet, so a leader that is isolated before the first replication gets no successor.
 async fn wait_for_leader(nodes: &[RaftNode], timeout: Duration) -> anyhow::Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -292,11 +296,13 @@ async fn wait_for_leader(nodes: &[RaftNode], timeout: Duration) -> anyhow::Resul
                 snapshots.join("\n  ")
             );
         }
-        for node in nodes {
+        let ready = nodes.iter().all(|node| {
             let metrics = node.raft.metrics().borrow_watched().clone();
-            if metrics.current_leader.is_some() {
-                return Ok(());
-            }
+            metrics.current_leader.is_some()
+                && metrics.membership_config.voter_ids().count() == nodes.len()
+        });
+        if ready {
+            return Ok(());
         }
         sleep(Duration::from_millis(25)).await;
     }
@@ -485,6 +491,29 @@ mod tests {
             "expected a leader after spawn"
         );
         Box::new(topology.controller).shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shutdown_completes_server_tasks() {
+        let topology = RaftTopology::spawn(3, Duration::from_millis(750))
+            .await
+            .expect("spawn 3-node raft topology");
+        let server_handles = topology.server_handles;
+        assert_eq!(server_handles.len(), 3, "one server task per node");
+        Box::new(topology.controller).shutdown().await;
+        // Liveness guard, not a latency assertion. Each server task must drain
+        // and complete once its shutdown oneshot fires. A `shutdown` that does
+        // not trigger the drain leaves the task running forever, so any bound
+        // tells "drained" from "hung"; the wide one tolerates a slow machine.
+        for (idx, handle) in server_handles.into_iter().enumerate() {
+            match tokio::time::timeout(Duration::from_secs(30), handle).await {
+                Ok(Ok(())) => {}
+                Ok(Err(join_err)) => panic!("server task {idx} did not exit cleanly: {join_err:?}"),
+                Err(_elapsed) => {
+                    panic!("server task {idx} did not complete after shutdown (drain hung?)")
+                }
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

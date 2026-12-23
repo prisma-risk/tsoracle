@@ -6,9 +6,9 @@ How to deploy tsoracle from the published container images and Helm chart. For r
 
 Two image families are published to GHCR on every release.
 
-**Fat image** — `ghcr.io/prisma-risk/tsoracle:<version>` — ships all three drivers (`file`, `openraft`, `paxos`) in a single image. Use it with the Helm chart and select the driver via the `driver` value; the chart's entrypoint picks the right binary at runtime. Convenient when you don't want to pin to a driver at image-pull time.
+**Fat image** — `ghcr.io/prisma-risk/tsoracle:<version>` — ships both drivers (`file`, `openraft`) in a single image. Use it with the Helm chart and select the driver via the `driver` value; the chart's entrypoint picks the right binary at runtime. Convenient when you don't want to pin to a driver at image-pull time.
 
-**Lean images** — `ghcr.io/prisma-risk/tsoracle-file:<version>`, `ghcr.io/prisma-risk/tsoracle-openraft:<version>`, `ghcr.io/prisma-risk/tsoracle-paxos:<version>` — each carries only one driver binary. Smaller footprint; useful when you know the driver ahead of time or want a tighter supply-chain attestation surface. Switch to a lean image by overriding `image.repository` in the Helm values (see the values table below).
+**Lean images** — `ghcr.io/prisma-risk/tsoracle-file:<version>` and `ghcr.io/prisma-risk/tsoracle-openraft:<version>` — each carries only one driver binary. Smaller footprint; useful when you know the driver ahead of time or want a tighter supply-chain attestation surface. Switch to a lean image by overriding `image.repository` in the Helm values (see the values table below).
 
 All images are multi-arch: `linux/amd64` and `linux/arm64`.
 
@@ -34,13 +34,6 @@ helm install tso oci://ghcr.io/prisma-risk/charts/tsoracle \
 
 The `file` driver requires `replicas=1`; the chart rejects any combination of `driver=file` with `replicas>1` at template-render time.
 
-**3-node HA with paxos:**
-
-```bash
-helm install tso oci://ghcr.io/prisma-risk/charts/tsoracle \
-  --set driver=paxos
-```
-
 **Using a lean image** (e.g. the openraft-only image, to avoid shipping unused driver binaries):
 
 ```bash
@@ -53,16 +46,16 @@ helm install tso oci://ghcr.io/prisma-risk/charts/tsoracle \
 
 | Value | Default | Meaning |
 |---|---|---|
-| `driver` | `openraft` | Which consensus driver to run: `file`, `openraft`, or `paxos`. |
-| `replicas` | `3` | Number of replicas. Must be `1` when `driver=file`; the chart errors otherwise. Recommended odd values for HA drivers: 3 or 5. |
+| `driver` | `openraft` | Which consensus driver to run: `file` or `openraft`. The chart refuses any other name. |
+| `replicas` | `3` | Number of replicas. Must be `1` when `driver=file`; the chart errors otherwise. Recommended odd values for `driver=openraft`: 3 or 5. |
 | `image.repository` | `ghcr.io/prisma-risk/tsoracle` | Image repository. Override with a lean image name to pull a single-driver image. |
 | `image.tag` | *(chart appVersion)* | Image tag. Defaults to the chart's appVersion; override to pin a specific release. |
 | `ports.client` | `50551` | gRPC port exposed to application clients. |
-| `ports.peer` | `50552` | gRPC port used for inter-node replication (openraft/paxos only). |
+| `ports.peer` | `50552` | gRPC port used for inter-node replication (openraft only). |
 | `tls.enabled` | `false` | Enable TLS on the client-facing gRPC port. Requires `tls.secretName` to be set. |
 | `tls.secretName` | `""` | Name of a Kubernetes Secret containing `tls.crt`, `tls.key`, and `ca.crt`. |
 | `tls.clientMtls` | `false` | Require client certificates on the API port (mutual TLS). Only meaningful when `tls.enabled=true`. |
-| `tls.allowInsecurePeer` | `false` | Required to render HA drivers (`openraft`, `paxos`) with `tls.enabled=false`. Opts out the peer-listener secure-by-default guard at both render and runtime. See [Peer-port trust boundary](operations.md#peer-port-trust-boundary). |
+| `tls.allowInsecurePeer` | `false` | Required to render `driver=openraft` with `tls.enabled=false`. Opts out the peer-listener secure-by-default guard at both render and runtime. See [Peer-port trust boundary](operations.md#peer-port-trust-boundary). |
 | `server.windowAhead` | `1s` | How far ahead the allocator extends the high-water on each window extension. See [Sizing window_ahead](operations.md#sizing-window_ahead). |
 | `server.failoverAdvance` | `1s` | How far past `serving_floor` the failover fence advances the high-water on leadership gain. See [Sizing failover_advance](operations.md#sizing-failover_advance). |
 | `server.logLevel` | `info` | Log level passed to the server (`error`, `warn`, `info`, `debug`, `trace`). |
@@ -90,9 +83,9 @@ helm install tso oci://ghcr.io/prisma-risk/charts/tsoracle \
 
 To also require client certificates on the API (mutual TLS), add `--set tls.clientMtls=true`. Clients must then present a certificate signed by the same CA.
 
-### Peer mTLS (HA drivers)
+### Peer mTLS (`openraft`)
 
-For `openraft` and `paxos` deployments, replication traffic between pods travels on the peer port (`ports.peer`). The chart secures this channel with the same Secret (`tls.secretName`). The peer CA is used to authenticate joining nodes: **any node holding a certificate signed by that CA can participate in the replication group**. Use a cluster-dedicated CA — one created solely for this tsoracle deployment — rather than a shared organizational CA. Rotating to a new CA requires replacing all peer certificates simultaneously; a mixed-CA cluster will not form.
+For `openraft` deployments, replication traffic between pods travels on the peer port (`ports.peer`). The chart secures this channel with the same Secret (`tls.secretName`). The peer CA is used to authenticate joining nodes: **any node holding a certificate signed by that CA can participate in the replication group**. Use a cluster-dedicated CA — one created solely for this tsoracle deployment — rather than a shared organizational CA. Rotating to a new CA requires replacing all peer certificates simultaneously; a mixed-CA cluster will not form.
 
 Node certificates must include SANs for every pod's DNS name in the StatefulSet headless service. For a release named `tso` in the `default` namespace with the default headless service suffix `-peer`, the required SANs are:
 
@@ -110,12 +103,24 @@ Adjust ordinals for the `replicas` count. Use a wildcard SAN (`*.tso-peer.defaul
 
 Creates a single Kubernetes **Deployment** (not a StatefulSet) backed by one PVC. No peer service; no PDB. Suitable for development, testing, or workloads that can tolerate TSO downtime during pod restarts. Not HA: a pod restart interrupts timestamp service until the new pod is ready.
 
-### HA (`driver=openraft` or `driver=paxos`)
+### HA (`driver=openraft`)
 
 Creates a **StatefulSet** with `replicas` pods (default 3), a headless peer **Service** for inter-node replication, and a **PodDisruptionBudget** to preserve quorum during voluntary disruptions. Each pod gets its own PVC under the StatefulSet's `volumeClaimTemplates`.
 
-For `openraft`, ordinal-0 bootstraps the raft cluster on first start; ordinals 1 and 2 join automatically. Replacing the StatefulSet without a data migration resets the cluster; scale carefully and back up PVCs before destructive operations.
+Ordinal-0 bootstraps the raft cluster on first start; ordinals 1 and 2 join automatically. Replacing the StatefulSet without a data migration resets the cluster; scale carefully and back up PVCs before destructive operations.
 
-For `paxos`, all nodes are peers from the start; the OmniPaxos leader election determines which node serves timestamps.
+The application client should be configured with all pod addresses (or the headless service DNS names) so it can discover the current leader via `NOT_LEADER` redirects. See [Client API and Usage](client-api-and-usage.md#leader-discovery-and-retries).
 
-In both HA modes, the application client should be configured with all pod addresses (or the headless service DNS names) so it can discover the current leader via `NOT_LEADER` redirects. See [Client API and Usage](client-api-and-usage.md#leader-discovery-and-retries).
+## The Paxos driver is removed
+
+tsoracle has no `paxos` driver any more. The chart, the container entrypoint and `tsoracle serve` refuse `paxos` and name the drivers that exist: `file` and `openraft`. The last versions of `tsoracle-driver-paxos` and `tsoracle-paxos-toolkit` stay on crates.io, but they get no more releases.
+
+A paxos cluster cannot change in place to `openraft`:
+
+- The two drivers do not share an on-disk format. The openraft driver does not read the paxos log or its high-water mark.
+- The two drivers do not share a peer protocol. A cluster cannot run nodes of both.
+- No command moves the high-water mark from a paxos cluster to an openraft cluster. `tsoracle init --seed-physical-ms` seeds the `file` driver only.
+
+**Do not upgrade a paxos release with `--set driver=openraft`.** The chart accepts that value, and the pods keep their volumes, but the openraft driver uses its own directory on them. The new cluster starts empty, at high-water 0. It then issues timestamps from the wall clock of its leader, and it has no record of the timestamps that the paxos cluster issued. The new timestamps can be equal to or lower than the old ones.
+
+To keep a paxos cluster, pin the chart, the image and the crates to the last release that has the driver.

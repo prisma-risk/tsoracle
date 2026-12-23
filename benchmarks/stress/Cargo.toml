@@ -17,7 +17,6 @@ default = []
 stress-failpoints = [
     "dep:fail",
     "tsoracle-server/failpoints",
-    "tsoracle-paxos-toolkit/failpoints",
 ]
 
 [dependencies]
@@ -27,7 +26,6 @@ clap               = { workspace = true, features = ["derive"] }
 hdrhistogram       = { workspace = true }
 humantime          = { workspace = true }
 humantime-serde    = { workspace = true }
-omnipaxos          = { workspace = true, features = ["serde"] }
 openraft           = { workspace = true }
 parking_lot        = { workspace = true }
 rand               = { workspace = true }
@@ -44,9 +42,7 @@ tsoracle-client          = { path = "../../crates/tsoracle-client", version = "1
 tsoracle-consensus       = { path = "../../crates/tsoracle-consensus", version = "2.3.1" }
 tsoracle-core            = { path = "../../crates/tsoracle-core", version = "2.3.1" }
 tsoracle-driver-openraft = { path = "../../crates/tsoracle-driver-openraft", version = "3.0.0" }
-tsoracle-driver-paxos    = { path = "../../crates/tsoracle-driver-paxos", version = "2.0.6" }
 tsoracle-openraft-toolkit = { path = "../../crates/tsoracle-openraft-toolkit", version = "2.0.0", features = ["test-fakes"] }
-tsoracle-paxos-toolkit   = { path = "../../crates/tsoracle-paxos-toolkit", version = "1.0.7", features = ["rocksdb-storage", "test-fakes"] }
 tsoracle-server          = { path = "../../crates/tsoracle-server", version = "3.3.1", features = ["test-fakes"] }
 
 fail = { workspace = true, optional = true }

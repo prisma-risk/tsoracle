@@ -24,7 +24,7 @@
 //! Driver selection, configuration, and peer transport for a standalone
 //! tsoracle node. See `build`.
 //!
-//! [`Standalone::admin`] is the runtime membership-admin handle ([`MembershipAdmin`]): live for the openraft driver (add a learner, promote it to voter, remove a node, and list members — served over the `--admin-listen` gRPC port), and [`UnsupportedAdmin`] for the file and paxos drivers, which reject every mutating op.
+//! [`Standalone::admin`] is the runtime membership-admin handle ([`MembershipAdmin`]): live for the openraft driver (add a learner, promote it to voter, remove a node, and list members — served over the `--admin-listen` gRPC port), and [`UnsupportedAdmin`] for the file driver, which rejects every mutating op.
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 use std::future::Future;
@@ -35,8 +35,8 @@ use tsoracle_consensus::ConsensusDriver;
 
 mod config;
 pub use config::{
-    AdminTlsConfig, DriverConfig, FileConfig, MemberAddr, OpenraftConfig, PaxosConfig,
-    PeerTlsConfig, RaftTuning, parse_peer_map,
+    AdminTlsConfig, DriverConfig, FileConfig, MemberAddr, OpenraftConfig, PeerTlsConfig,
+    RaftTuning, parse_peer_map,
 };
 
 mod drivers;
@@ -48,11 +48,6 @@ pub use drivers::file::init_file_seeded;
 /// instead of binding internally. See `drivers::openraft::build_openraft_with_listeners`.
 #[cfg(all(any(test, feature = "test-support"), feature = "openraft"))]
 pub use drivers::openraft::build_openraft_with_listeners;
-
-/// Test-only entry point that builds a paxos node from a pre-bound peer
-/// listener. See `drivers::paxos::build_paxos_with_listeners`.
-#[cfg(all(any(test, feature = "test-support"), feature = "paxos"))]
-pub use drivers::paxos::build_paxos_with_listeners;
 
 mod error;
 pub use error::StandaloneError;
@@ -77,7 +72,7 @@ pub mod admin_proto {
 mod transport;
 pub use transport::{FatalSignal, TransportHandle};
 
-#[cfg(any(feature = "openraft", feature = "paxos"))]
+#[cfg(feature = "openraft")]
 pub(crate) mod peer_tls;
 
 #[cfg(feature = "openraft")]
@@ -92,16 +87,16 @@ pub struct Standalone {
     transport: TransportHandle,
     /// Driver-specific action run when the shutdown signal fires, BEFORE the
     /// client server stops accepting (openraft: graceful leadership handoff;
-    /// file/paxos: none). Lazy — it reads live state when awaited at shutdown.
+    /// file: none). Lazy — it reads live state when awaited at shutdown.
     drain: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     /// Runtime membership administration for this driver.
     pub admin: Arc<dyn MembershipAdmin>,
     /// Peer transport for the membership-admin gRPC server (openraft only;
-    /// `noop` for file/paxos in this sub-project).
+    /// `noop` for file).
     admin_transport: TransportHandle,
     /// Address the admin gRPC server actually bound to, after `:0` resolution.
     /// `None` when no admin listener was requested or for drivers that do not
-    /// serve an admin surface (file, paxos).
+    /// serve an admin surface (file).
     admin_listen_addr: Option<std::net::SocketAddr>,
     /// Fail-fast signal shared by the transport supervisors: trips when a
     /// peer or admin server task exits unexpectedly. Inert for the file
@@ -113,7 +108,7 @@ impl Standalone {
     /// Take the pre-shutdown drain action, if the driver has one. Await the
     /// returned future when the shutdown signal fires (before stopping the
     /// client gRPC server), then call [`Standalone::shutdown`] for the peer
-    /// transport. `None` for drivers without a drain step (file, paxos).
+    /// transport. `None` for drivers without a drain step (file).
     pub fn take_drain(&mut self) -> Option<Pin<Box<dyn Future<Output = ()> + Send>>> {
         self.drain.take()
     }
@@ -152,7 +147,5 @@ pub async fn build(cfg: DriverConfig) -> Result<Standalone, StandaloneError> {
         DriverConfig::File(c) => drivers::file::build_file(c),
         #[cfg(feature = "openraft")]
         DriverConfig::Openraft(c) => drivers::openraft::build_openraft(c).await,
-        #[cfg(feature = "paxos")]
-        DriverConfig::Paxos(c) => drivers::paxos::build_paxos(c).await,
     }
 }

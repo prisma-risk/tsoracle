@@ -52,14 +52,6 @@ The string is matched verbatim against the registry — typos at the call site o
 
 ## Current sites
 
-### `tsoracle-driver-paxos` — 3 sites in `crates/tsoracle-driver-paxos/src/standalone.rs`
-
-| Site name | Position | Test |
-|---|---|---|
-| `standalone_host::apply_task::between_iterations` | End of the `apply_notify` branch in the apply task's `tokio::select!`, after `drain_decided_into` + `maybe_snapshot` and before the loop returns to the next `select!`. | `stop_delivers_shutdown_when_apply_task_is_mid_iteration` |
-| `standalone_host::current_high_water::after_append_before_await` | In `PaxosHighWaterHost::current_high_water`, after the `Barrier` append and before the first `Notified::enable()` registers as an `apply_notifier` waiter. | `current_high_water_returns_when_apply_drained_before_register` |
-| `standalone_host::submit_advance::after_append_before_await` | In `PaxosHighWaterHost::submit_advance`, after the `Advance` append and before the first `Notified::enable()` registers as an `apply_notifier` waiter. | `submit_advance_returns_when_apply_drained_before_register` |
-
 ### `tsoracle-server` — 2 sites in `crates/tsoracle-server/src/fence.rs` and `crates/tsoracle-server/src/lease_flow.rs`
 
 | Site name | Position | Test |
@@ -85,7 +77,7 @@ The release handle is an ordinary `Arc<Notify>`, so all of `notify_one`, `notify
 ## Adding a new site
 
 1. Pick a name following `{module}::{site}::{temporal_phrase}`.
-2. Insert `tsoracle_yieldpoint::yieldpoint!("name")` at the source position. The consumer crate must already declare a `yieldpoints` Cargo feature that pulls in `tsoracle-yieldpoint/yieldpoints` and depend on `tsoracle-yieldpoint = { workspace = true }` — see `tsoracle-driver-paxos` or `tsoracle-server` as the canonical references.
+2. Insert `tsoracle_yieldpoint::yieldpoint!("name")` at the source position. The consumer crate must already declare a `yieldpoints` Cargo feature that pulls in `tsoracle-yieldpoint/yieldpoints` and depend on `tsoracle-yieldpoint = { workspace = true }` — see `tsoracle-server` as the canonical reference.
 3. If the call site is inside a critical section guarded by a `parking_lot` mutex (or any non-`Send`-across-`.await` guard), drop the guard before the macro invocation. The macro contains `.await`, so a guard held across it would make the enclosing future `!Send` and `tokio::spawn` would reject it.
 4. Add a test in `crates/<crate>/tests/<topic>.rs`. Follow the pattern in this doc.
 5. Run `cargo test -p <crate> --features yieldpoints` locally and confirm everything still passes. To confirm the test actually catches the bug it's claimed to: temporarily invert the fix, re-run, observe the `Elapsed(())` timeout. Revert the production code before committing.

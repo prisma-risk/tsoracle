@@ -1,6 +1,6 @@
 # Zero-downtime format-migration upgrade runbook (openraft driver)
 
-This runbook describes how to roll a tsoracle openraft cluster from one persisted-and-wire format version to the next (`v_n` to `v_n+1`) with zero downtime, and the one-way finalization contract that follows. It applies only to the openraft driver; the paxos and file drivers keep stop-the-world version bumps and are out of scope. The format version governs both the on-disk RocksDB layout (log entries, snapshots, meta) and the peer-RPC payloads, because those share the same encoded types.
+This runbook describes how to roll a tsoracle openraft cluster from one persisted-and-wire format version to the next (`v_n` to `v_n+1`) with zero downtime, and the one-way finalization contract that follows. It applies only to the openraft driver; the file driver keeps stop-the-world version bumps and is out of scope. The format version governs both the on-disk RocksDB layout (log entries, snapshots, meta) and the peer-RPC payloads, because those share the same encoded types.
 
 ## Concepts
 

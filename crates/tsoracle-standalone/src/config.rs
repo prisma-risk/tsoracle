@@ -23,7 +23,6 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Duration;
 
 /// openraft's three-address membership entry: the raft peer RPC address, the
 /// scheme-less service endpoint clients are redirected to, and the scheme-less
@@ -117,36 +116,18 @@ pub struct OpenraftConfig {
     pub allow_insecure_peer: bool,
 }
 
-#[derive(Debug, Clone)]
-pub struct PaxosConfig {
-    pub node_id: u64,
-    pub peer_listen: std::net::SocketAddr,
-    /// id -> paxos peer addr. Required at EVERY start (OmniPaxos has no
-    /// membership-driven addressing).
-    pub peers: BTreeMap<u64, String>,
-    /// id -> tsoracle service endpoint for LeaderHint follower-redirect.
-    pub tso_peers: BTreeMap<u64, String>,
-    pub data_dir: PathBuf,
-    pub tick_interval: Duration,
-    pub peer_tls: Option<PeerTlsConfig>,
-    /// When `false`, a non-loopback `peer_listen` without `peer_tls` is
-    /// rejected at build() (see `StandaloneError::PeerInsecureRoutable`).
-    /// Set `true` to opt out — intended only for single-host dev or
-    /// service-mesh-terminated mTLS, and matches the helm chart's
-    /// `tls.allowInsecurePeer`.
-    pub allow_insecure_peer: bool,
-}
-
+// A caller builds this value one time at startup, so the size difference has no cost. A `Box` would
+// change the public type of the `Openraft` variant.
+#[allow(clippy::large_enum_variant)]
 pub enum DriverConfig {
     #[cfg(feature = "file")]
     File(FileConfig),
     #[cfg(feature = "openraft")]
     Openraft(OpenraftConfig),
-    #[cfg(feature = "paxos")]
-    Paxos(PaxosConfig),
 }
 
-/// Parse a comma-separated `id=host:port` peer map. Public so the bin and examples can reuse it instead of duplicating the parser.
+/// Parse a comma-separated `id=host:port` peer map. Public so that a binary with its own command line
+/// does not need its own parser.
 pub fn parse_peer_map(input: &str) -> Result<BTreeMap<u64, String>, String> {
     let mut out = BTreeMap::new();
     for pair in input.split(',') {

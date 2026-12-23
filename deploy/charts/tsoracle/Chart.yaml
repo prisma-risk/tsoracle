@@ -1,6 +1,6 @@
 apiVersion: v2
 name: tsoracle
-description: Distributed timestamp oracle (file / openraft / paxos drivers)
+description: Distributed timestamp oracle (file / openraft drivers)
 type: application
 version: 0.2.0
 appVersion: "1.0.0"

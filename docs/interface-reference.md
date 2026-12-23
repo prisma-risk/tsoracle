@@ -231,7 +231,7 @@ See [The leader-hint trailer](key-subsystems.md#the-leader-hint-trailer) for the
 
 ## Admin gRPC reference
 
-The membership-admin surface is bound to a separate listen address (`--admin-listen`), separate from the public `TsoService` port, and is **implemented only by the `openraft` driver**. The `file` and `paxos` drivers return `UNSUPPORTED` for every mutating RPC; `ListMembers` works on all drivers and reports a fixed view for `paxos`/`file`.
+The membership-admin surface is bound to a separate listen address (`--admin-listen`), separate from the public `TsoService` port, and is **implemented only by the `openraft` driver**. The `file` driver returns `UNSUPPORTED` for every mutating RPC; `ListMembers` works on both drivers and reports a fixed view for `file`.
 
 All mutating RPCs are **idempotent on the target id**: re-issuing a successful change is a no-op. The server serializes them on an internal lock — two reconfigurations cannot race. Mutating RPCs are **leader-only**: a non-leader returns `ok=false`, `error=NOT_LEADER`, and (when known) `leader_admin_endpoint` set to the leader's admin port. The `tsoracle admin` CLI uses this for one-step re-routing.
 
@@ -280,7 +280,7 @@ The three address fields are required at `AddLearner` time and stored verbatim i
 |---|---|
 | `ADMIN_ERROR_KIND_UNSPECIFIED` (0) | proto3 default. The server never emits this with `ok == false`; the wire never carries `error=UNSPECIFIED` paired with `ok=false`. |
 | `NOT_LEADER` (1) | Mutating RPC reached a follower. `leader_admin_endpoint` carries the leader's admin port when known. Note that `ActivateFormat`'s `NOT_LEADER` always leaves `leader_admin_endpoint` empty (the underlying error is a unit variant). |
-| `UNSUPPORTED` (2) | This driver does not implement runtime membership changes. Returned by `paxos` and `file` for every mutating RPC. |
+| `UNSUPPORTED` (2) | This driver does not implement runtime membership changes. Returned by `file` for every mutating RPC. |
 | `NOT_MEMBER` (3) | `Promote` against an id not currently in the membership. |
 | `NOT_CAUGHT_UP` (4) | Reserved. The current openraft impl folds learner-not-caught-up into `DRIVER` with the upstream error text; this variant is reserved for a future explicit catch-up check. |
 | `WOULD_LOSE_QUORUM` (5) | `RemoveNode` against the last remaining voter. Other quorum-loss shapes (e.g. removing two of three) are the operator's responsibility. |
@@ -309,13 +309,12 @@ Source of truth: [`crates/tsoracle-bin/src/cli.rs`](../crates/tsoracle-bin/src/c
 tsoracle [SERVE-FILE-FLAGS]
 tsoracle serve file     [SERVE-FILE-FLAGS]
 tsoracle serve openraft [SERVE-COMMON-FLAGS] [OPENRAFT-FLAGS]
-tsoracle serve paxos    [SERVE-COMMON-FLAGS] [PAXOS-FLAGS]
 tsoracle init           --seed-physical-ms <N> [--state-dir <PATH>]
 tsoracle export file    --state-dir <PATH> [--compact]  # stopped-state-export feature
 tsoracle admin <SUBCOMMAND> ...      # openraft feature only
 ```
 
-Bare `tsoracle` (no subcommand) is exactly equivalent to `tsoracle serve file` with all defaults. `tsoracle --help` and `tsoracle <SUBCOMMAND> --help` print clap-generated usage; this section is the long-form reference.
+Bare `tsoracle` (no subcommand) is exactly equivalent to `tsoracle serve file` with all defaults. `tsoracle --help` and `tsoracle <SUBCOMMAND> --help` print clap-generated usage; this section is the long-form reference. `tsoracle serve` refuses any other driver name with exit code 2 and names the drivers in the build.
 
 ### Flags shared by every `serve` subcommand
 
@@ -368,25 +367,6 @@ Common flags (above), plus:
 | `--peer-tls-cert` | path | — | PEM node certificate for the peer transport. Enables peer mTLS — needs all three `--peer-tls-*` flags. |
 | `--peer-tls-key` | path | — | PEM private key paired with `--peer-tls-cert`. |
 | `--peer-tls-ca` | path | — | PEM CA used to verify connecting peers. Cluster-dedicated. |
-| `--allow-insecure-peer` | bool | `false` | Opt out of the peer-listener secure-by-default guard. Allows routable bind without `--peer-tls-*`. Matches the helm chart's `tls.allowInsecurePeer`. Intended for single-host dev or service-mesh-terminated mTLS only. |
-
-### `tsoracle serve paxos`
-
-HA via OmniPaxos. Three or more nodes. Compiled in when the binary is built with the `paxos` feature (enabled by default on crates.io releases).
-
-Common flags (above), plus:
-
-| Flag | Type | Default | Meaning |
-|---|---|---|---|
-| `--node-id` | `u64` | *required* | This node's OmniPaxos pid. Must be unique across the cluster. |
-| `--peer-listen` | `SocketAddr` | *required* | Bind address for the paxos peer transport. Plaintext on loopback; routable bind requires the `--peer-tls-*` triple or `--allow-insecure-peer`. See [Peer-port trust boundary](operations.md#peer-port-trust-boundary). |
-| `--peers` | string | *required* | Comma-separated `id=host:port` paxos peer addresses. Required at every start, not just bootstrap. |
-| `--tso-peers` | string | *required* | Comma-separated `id=host:port` tsoracle service addresses (per-node `TsoService` ports), used to populate `LeaderHint` for follower redirects. |
-| `--data-dir` | path | *required* | Directory for the paxos log + meta. |
-| `--tick-interval` | duration | `20ms` | OmniPaxos tick interval. |
-| `--peer-tls-cert` | path | — | PEM node certificate for the peer transport. Enables peer mTLS — needs all three `--peer-tls-*` flags. |
-| `--peer-tls-key` | path | — | PEM private key paired with `--peer-tls-cert`. |
-| `--peer-tls-ca` | path | — | PEM CA used to verify connecting peers. |
 | `--allow-insecure-peer` | bool | `false` | Opt out of the peer-listener secure-by-default guard. Allows routable bind without `--peer-tls-*`. Matches the helm chart's `tls.allowInsecurePeer`. Intended for single-host dev or service-mesh-terminated mTLS only. |
 
 ### `tsoracle export file`
@@ -493,12 +473,10 @@ Published on crates.io. Generated reference: <https://docs.rs/tsoracle> (and ana
 | [`tsoracle-consensus`](https://docs.rs/tsoracle-consensus) | The `ConsensusDriver` trait. Implement this to back tsoracle with your own replicated log. | [Consensus Integration](consensus-integration.md) |
 | [`tsoracle-driver-file`](https://docs.rs/tsoracle-driver-file) | Single-node fsync-durable driver. The default. | [Driver Comparison](driver-comparison.md) |
 | [`tsoracle-driver-openraft`](https://docs.rs/tsoracle-driver-openraft) | Driver wrapping an openraft cluster. | [Driver Comparison](driver-comparison.md) |
-| [`tsoracle-driver-paxos`](https://docs.rs/tsoracle-driver-paxos) | Driver wrapping an OmniPaxos cluster. | [Driver Comparison](driver-comparison.md) |
 | [`tsoracle-standalone`](https://docs.rs/tsoracle-standalone) | Per-driver bootstrap helpers + peer transport. Used by the CLI binary; also embeddable. | — |
 | [`tsoracle-proto`](https://docs.rs/tsoracle-proto) | Generated protobuf types for `tsoracle.v1.TsoService`. Use directly only when bypassing `tsoracle-client`. | [§ gRPC wire reference](#grpc-wire-reference) |
 | [`tsoracle-codec`](https://docs.rs/tsoracle-codec) | Versioned postcard codec for on-disk and in-meta records. | [Format-migration upgrade](format-migration-upgrade.md) |
 | [`tsoracle-openraft-toolkit`](https://docs.rs/tsoracle-openraft-toolkit) | Lower-level openraft glue, including `LogStoreCodec<C>`. For driver authors and embedders who already host their own openraft. | [Consensus Integration](consensus-integration.md) |
-| [`tsoracle-paxos-toolkit`](https://docs.rs/tsoracle-paxos-toolkit) | Lower-level OmniPaxos glue. | [Consensus Integration](consensus-integration.md) |
 | [`tsoracle-failpoint`](https://docs.rs/tsoracle-failpoint), [`tsoracle-yieldpoint`](https://docs.rs/tsoracle-yieldpoint) | Test-only fault-injection points. Compiled in only when the `failpoints` / `yieldpoints` feature is enabled. | [Failpoint Testing](failpoint-testing.md), [Yield-point Testing](yieldpoint-testing.md) |
 
 ## Stability and versioning

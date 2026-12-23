@@ -11,9 +11,6 @@ echo "$out" | grep -q "kind: PodDisruptionBudget" || { echo "openraft: missing P
 echo "$out" | grep -q "clusterIP: None" || { echo "openraft: missing headless Service"; exit 1; }
 echo "$out" | grep -q "kind: NetworkPolicy" || { echo "openraft: missing NetworkPolicy"; exit 1; }
 
-# paxos => same HA shape
-helm template t "$chart" --set driver=paxos,tls.allowInsecurePeer=true | grep -q "kind: StatefulSet" || { echo "paxos: missing StatefulSet"; exit 1; }
-
 # file => Deployment + PVC, no StatefulSet, no headless svc, no NetworkPolicy (replicas=1 to pass the guard)
 out=$(helm template t "$chart" --set driver=file,replicas=1)
 echo "$out" | grep -q "kind: Deployment" || { echo "file: missing Deployment"; exit 1; }
@@ -30,6 +27,19 @@ if helm template t "$chart" --set driver=file,replicas=3 >/dev/null 2>&1; then
     echo "file+replicas guard missing"; exit 1
 fi
 
+# invariant: a driver that does not exist must FAIL and name the drivers that do. paxos was a
+# driver, so old values files can still ask for it.
+if err=$(helm template t "$chart" --set driver=paxos,tls.allowInsecurePeer=true 2>&1); then
+    echo "unknown-driver guard missing"; exit 1
+fi
+echo "$err" | grep -q "driver must be file or openraft" || { echo "unknown driver: message must name the drivers, got: $err"; exit 1; }
+
+# invariant: the image entrypoint refuses the same driver in the same way
+if err=$(DRIVER=paxos sh "$chart/../../entrypoint.sh" 2>&1); then
+    echo "entrypoint: unknown-driver guard missing"; exit 1
+fi
+echo "$err" | grep -q "unknown DRIVER: paxos (want file|openraft)" || { echo "entrypoint: message must name the drivers, got: $err"; exit 1; }
+
 # invariant: tls.enabled without secretName must FAIL
 if helm template t "$chart" --set driver=openraft,tls.enabled=true >/dev/null 2>&1; then
     echo "tls-without-secret guard missing"; exit 1
@@ -39,9 +49,6 @@ fi
 if helm template t "$chart" --set driver=openraft >/dev/null 2>&1; then
     echo "insecure-peer guard missing (openraft)"; exit 1
 fi
-if helm template t "$chart" --set driver=paxos >/dev/null 2>&1; then
-    echo "insecure-peer guard missing (paxos)"; exit 1
-fi
 
 # opt-out: allowInsecurePeer renders but still ships a NetworkPolicy by default
 helm template t "$chart" --set driver=openraft,tls.allowInsecurePeer=true | grep -q "kind: NetworkPolicy" \
@@ -50,8 +57,6 @@ helm template t "$chart" --set driver=openraft,tls.allowInsecurePeer=true | grep
 # opt-out: allowInsecurePeer also injects ALLOW_INSECURE_PEER env (Task 6: chart -> binary pass-through)
 helm template t "$chart" --set driver=openraft,tls.allowInsecurePeer=true | grep -q "ALLOW_INSECURE_PEER" \
     || { echo "allowInsecurePeer: ALLOW_INSECURE_PEER env not injected (openraft)"; exit 1; }
-helm template t "$chart" --set driver=paxos,tls.allowInsecurePeer=true | grep -q "ALLOW_INSECURE_PEER" \
-    || { echo "allowInsecurePeer: ALLOW_INSECURE_PEER env not injected (paxos)"; exit 1; }
 
 # TLS enabled MUST suppress ALLOW_INSECURE_PEER injection (TLS path wins; opt-out would be a no-op or mask a bad Secret)
 if helm template t "$chart" --set driver=openraft,tls.enabled=true,tls.secretName=certs,tls.allowInsecurePeer=true | grep -q "ALLOW_INSECURE_PEER"; then
