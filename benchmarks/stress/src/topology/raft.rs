@@ -260,7 +260,7 @@ impl RaftTopology {
             .await
             .context("raft topology: initialize membership")?;
 
-        wait_for_leader(&nodes, Duration::from_secs(2)).await?;
+        wait_for_leader(&nodes, Duration::from_secs(30)).await?;
 
         Ok(RaftTopology {
             controller: RaftController {
@@ -273,6 +273,10 @@ impl RaftTopology {
     }
 }
 
+/// Wait until every node knows the leader and has every voter in its membership.
+///
+/// The leader knows both first. openraft sets no election deadline on a node whose own log has no
+/// membership yet, so a leader that is isolated before the first replication gets no successor.
 async fn wait_for_leader(nodes: &[RaftNode], timeout: Duration) -> anyhow::Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -281,22 +285,27 @@ async fn wait_for_leader(nodes: &[RaftNode], timeout: Duration) -> anyhow::Resul
                 .iter()
                 .map(|n| {
                     let metrics = n.raft.metrics().borrow_watched().clone();
+                    let voters: Vec<_> = metrics.membership_config.voter_ids().collect();
                     format!(
-                        "node {} state={:?} term={:?} leader={:?}",
+                        "node {} state={:?} term={:?} leader={:?} voters={voters:?}",
                         n.node_id.0, metrics.state, metrics.current_term, metrics.current_leader
                     )
                 })
                 .collect();
             bail!(
-                "raft topology: no leader within {timeout:?}; snapshots:\n  {}",
+                "raft topology: not every node has a leader and {} voters within {timeout:?}; \
+                 snapshots:\n  {}",
+                nodes.len(),
                 snapshots.join("\n  ")
             );
         }
-        for node in nodes {
+        let ready = nodes.iter().all(|node| {
             let metrics = node.raft.metrics().borrow_watched().clone();
-            if metrics.current_leader.is_some() {
-                return Ok(());
-            }
+            metrics.current_leader.is_some()
+                && metrics.membership_config.voter_ids().count() == nodes.len()
+        });
+        if ready {
+            return Ok(());
         }
         sleep(Duration::from_millis(25)).await;
     }
@@ -485,6 +494,29 @@ mod tests {
             "expected a leader after spawn"
         );
         Box::new(topology.controller).shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shutdown_completes_server_tasks() {
+        let topology = RaftTopology::spawn(3, Duration::from_millis(750))
+            .await
+            .expect("spawn 3-node raft topology");
+        let server_handles = topology.server_handles;
+        assert_eq!(server_handles.len(), 3, "one server task per node");
+        Box::new(topology.controller).shutdown().await;
+        // Liveness guard, not a latency assertion. Each server task must drain
+        // and complete once its shutdown oneshot fires. A `shutdown` that does
+        // not trigger the drain leaves the task running forever, so any bound
+        // tells "drained" from "hung"; the wide one tolerates a slow machine.
+        for (idx, handle) in server_handles.into_iter().enumerate() {
+            match tokio::time::timeout(Duration::from_secs(30), handle).await {
+                Ok(Ok(())) => {}
+                Ok(Err(join_err)) => panic!("server task {idx} did not exit cleanly: {join_err:?}"),
+                Err(_elapsed) => {
+                    panic!("server task {idx} did not complete after shutdown (drain hung?)")
+                }
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -786,7 +818,9 @@ mod tests {
             Err(err) => {
                 let msg = format!("{err:#}");
                 assert!(
-                    msg.contains("no leader within") && msg.contains("snapshots:"),
+                    msg.contains("not every node has a leader and 3 voters within")
+                        && msg.contains("snapshots:")
+                        && msg.contains("voters=["),
                     "unexpected error: {msg}",
                 );
             }
