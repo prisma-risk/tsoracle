@@ -154,9 +154,8 @@ async fn get_seq_empty_key_returns_invalid_argument() {
 }
 
 /// A driver that is a healthy leader for the timestamp path but has no dense
-/// support (it inherits the trait's default `advance_dense` → `DenseUnsupported`,
-/// exactly like the openraft/paxos drivers do until their follow-up PRs). Used
-/// to assert how the GetSeq handler surfaces an unsupported driver.
+/// support (it inherits the trait's default `advance_dense` → `DenseUnsupported`).
+/// Used to assert how the GetSeq handler surfaces an unsupported driver.
 struct DenseUnsupportedDriver;
 
 /// A driver that supports dense sequences but returns `DenseNotActivated` from

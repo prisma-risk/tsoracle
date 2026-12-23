@@ -52,8 +52,8 @@ pub(crate) enum AttemptOutcome {
     LeaderHint {
         endpoint: String,
         /// `None` only when the server omitted the leader epoch from the
-        /// `LeaderHint` payload (a paxos backend, or an older openraft
-        /// server). Once populated, the cache uses it as the upper bound
+        /// `LeaderHint` payload (a driver with no epoch, or an older
+        /// openraft server). Once populated, the cache uses it as the upper bound
         /// future hints must meet to be honored.
         epoch: Option<u128>,
     },

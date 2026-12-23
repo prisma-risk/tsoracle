@@ -573,8 +573,8 @@ where
         let cf_log = self.log_cf_handle();
         let start_key = self.keys.log_key(truncate_at);
         // Exclusive end past `log_key(u64::MAX)`; a single range tombstone
-        // replaces the former per-key delete loop (matches the paxos `trim`
-        // strategy). For `GroupPrefixed` the bound stays below the next group.
+        // replaces the former per-key delete loop. For `GroupPrefixed` the bound
+        // stays below the next group.
         let end_key = self.keys.log_end_bound();
 
         let mut batch = WriteBatch::default();

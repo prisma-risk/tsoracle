@@ -335,7 +335,7 @@ mod tests {
         assert_eq!(pool.cached_leader().as_deref(), Some("a:1"));
     }
 
-    /// A hint that carries no `leader_epoch` (a paxos backend, or an older
+    /// A hint that carries no `leader_epoch` (a driver with no epoch, or an older
     /// openraft server) is accepted unconditionally so the client remains
     /// useful during a mixed-version deployment.
     #[test]

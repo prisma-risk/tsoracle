@@ -124,8 +124,8 @@ pub fn decode<T: DeserializeOwned>(expected_version: u8, bytes: &[u8]) -> Result
 /// Consumers whose trait surface speaks `io::Error` — the openraft
 /// `RaftLogStorage` / `RaftStateMachine` implementations — share this one mapping
 /// so the version-mismatch-to-`InvalidData` contract can't drift between them.
-/// (The paxos toolkit surfaces [`CodecError`] through its own `thiserror` error
-/// enum and so does not use this.)
+/// (A consumer with its own error enum can surface [`CodecError`] directly and
+/// so does not need this.)
 pub fn codec_io_error(context: &str, err: CodecError) -> io::Error {
     match err {
         foreign_version @ (CodecError::Version { .. } | CodecError::VersionUnsupported { .. }) => {

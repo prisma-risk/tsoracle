@@ -29,9 +29,8 @@
 //! `current = max(current, at_least)`, which makes the operation idempotent
 //! under retries and monotone under reordering — matching the
 //! [`tsoracle_consensus::ConsensusDriver`] "advance to at least" contract. The
-//! payload is the cross-backend [`tsoracle_consensus::AdvancePayload`], shared
-//! with the paxos driver so the "advance" command carries one name and one
-//! field across backends.
+//! payload is the cross-backend [`tsoracle_consensus::AdvancePayload`], so the
+//! "advance" command carries one name and one field across backends.
 
 use std::collections::BTreeSet;
 use std::fmt;
