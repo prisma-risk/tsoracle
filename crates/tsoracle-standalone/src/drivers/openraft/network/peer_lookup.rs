@@ -22,8 +22,8 @@
 //
 
 //! The name lookups of the openraft peers and their limits. A lookup holds a blocking thread until
-//! the resolver returns, and nothing can stop it earlier. [`PeerLookups`] has the rule that keeps
-//! their number small and still lets a peer come back when no old lookup ends.
+//! the resolver returns, and nothing can stop it earlier. [`PeerLookups`] limits the number of
+//! lookups and can pass an unused answer to the next dial.
 
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -50,16 +50,18 @@ pub(super) const PEER_SLOW_LOOKUP_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Hard limit of the lookups of one peer.
 ///
-/// - **Not too small.** The resolver of glibc with its default options gives up after 56 s at the
-///   latest: three name servers that do not answer, and a short name with a search list of three
-///   domains. With 60 s for each lookup, 24 + 60 / 5 + 1 = 37 run at one time. Such a resolver thus
-///   never reaches the limit, whatever the length of the outage. If a lookup never ends, the limit
-///   comes after about 100 s.
+/// - With the default glibc options, a `SERVFAIL` reply between two silent servers can make a
+///   lookup last 88 s with three search domains or 110 s with four. A truncated reply followed by
+///   a stalled TCP retry can leave the lookup blocked indefinitely. If no lookup ends, the limit
+///   comes after about 100 s of continuous dials.
 /// - **Not too large.** The runtime of the server has 512 blocking threads, the default of tokio,
 ///   and other work needs some of them. The raft calls and the capability query have a pool each.
 ///   A cluster of 7 nodes, more than the 3 or 5 that we recommend, thus uses at most
 ///   6 peers * 2 pools * 40 = 480 threads.
 pub(super) const PEER_MAX_LOOKUPS: usize = 40;
+
+/// Give the next dial time to pick up a late answer, then require a fresh lookup.
+pub(super) const LATE_ANSWER_TTL: Duration = Duration::from_secs(5);
 
 /// Resolves a host name on a blocking thread.
 pub(super) type Lookup = Arc<dyn Fn(&str) -> io::Result<Vec<SocketAddr>> + Send + Sync>;
@@ -77,31 +79,88 @@ pub(super) fn system_lookup() -> Lookup {
 pub(super) struct PeerLookups {
     target: NodeId,
     state: Mutex<LookupState>,
-    ended: Notify,
+    changed: Notify,
 }
 
 #[derive(Default)]
 struct LookupState {
     running: usize,
     last_slow_start: Option<Instant>,
+    next_id: u64,
+    newest_answer: Option<u64>,
+    late_answer: Option<LateAnswer>,
     /// The warning about the hard limit is in the log. The next one needs a peer that had fewer
     /// than [`PEER_FAST_LOOKUPS`] between them.
     warned: bool,
 }
 
-/// One lookup that runs. Its thread holds it.
-struct RunningLookup(Arc<PeerLookups>);
+struct LateAnswer {
+    expires: Instant,
+    addrs: Vec<SocketAddr>,
+}
+
+enum NextLookup {
+    Answer(Vec<SocketAddr>),
+    Start(RunningLookup),
+}
+
+enum LookupDecision {
+    Ready(NextLookup),
+    Wait { until: Option<Instant>, warn: bool },
+}
+
+impl LookupState {
+    fn end_lookup(&mut self) {
+        self.running -= 1;
+        if self.running < PEER_FAST_LOOKUPS {
+            self.warned = false;
+        }
+    }
+
+    fn discard_expired_answer(&mut self, now: Instant) {
+        if self
+            .late_answer
+            .as_ref()
+            .is_some_and(|answer| now >= answer.expires)
+        {
+            self.late_answer = None;
+        }
+    }
+}
+
+/// One lookup and its place in the peer pool. The reply holds the place until it is delivered.
+struct RunningLookup {
+    owner: Arc<PeerLookups>,
+    id: u64,
+}
 
 impl Drop for RunningLookup {
     fn drop(&mut self) {
-        {
-            let mut state = self.0.state();
-            state.running -= 1;
-            if state.running < PEER_FAST_LOOKUPS {
-                state.warned = false;
+        self.owner.state().end_lookup();
+        self.owner.changed.notify_waiters();
+    }
+}
+
+/// Return an unused answer to the peer. This also covers cancellation after the worker sent
+/// the reply but before the dial read it.
+struct LookupReply {
+    running: RunningLookup,
+    expires: Instant,
+    addrs: Vec<SocketAddr>,
+}
+
+impl Drop for LookupReply {
+    fn drop(&mut self) {
+        if !self.addrs.is_empty() && Instant::now() < self.expires {
+            let mut state = self.running.owner.state();
+            if state.newest_answer == Some(self.running.id) {
+                state.late_answer = Some(LateAnswer {
+                    expires: self.expires,
+                    addrs: std::mem::take(&mut self.addrs),
+                });
             }
         }
-        self.0.ended.notify_waiters();
+        // RunningLookup releases the place and wakes the waiting dials after publication.
     }
 }
 
@@ -110,7 +169,7 @@ impl PeerLookups {
         Arc::new(PeerLookups {
             target,
             state: Mutex::default(),
-            ended: Notify::new(),
+            changed: Notify::new(),
         })
     }
 
@@ -120,53 +179,83 @@ impl PeerLookups {
     }
 
     pub(super) fn is_idle(&self) -> bool {
-        self.state().running == 0
+        let mut state = self.state();
+        state.discard_expired_answer(Instant::now());
+        state.running == 0 && state.late_answer.is_none()
     }
 
-    /// Wait until one more lookup can start.
-    async fn start(self: Arc<Self>) -> RunningLookup {
+    /// Wait for a late answer or for permission to start one more lookup.
+    async fn next(self: &Arc<Self>) -> NextLookup {
         loop {
             // Register before the check, because `notify_waiters` stores nothing for a later wait.
-            let mut ended = std::pin::pin!(self.ended.notified());
-            ended.as_mut().enable();
-            let next_slow_start = match self.try_start() {
-                Ok(()) => return RunningLookup(self.clone()),
-                Err(next_slow_start) => next_slow_start,
+            let mut changed = std::pin::pin!(self.changed.notified());
+            changed.as_mut().enable();
+            let (until, warn) = match self.try_next() {
+                LookupDecision::Wait { until, warn } => (until, warn),
+                LookupDecision::Ready(ready) => return ready,
             };
-            tokio::select! {
-                () = ended => {}
-                Some(()) = OptionFuture::from(next_slow_start.map(sleep_until)) => {}
-            }
-        }
-    }
-
-    /// Count one more lookup. If it cannot start, the error has the time at which it can, or `None`
-    /// at the hard limit.
-    fn try_start(&self) -> Result<(), Option<Instant>> {
-        let mut state = self.state();
-        if state.running >= PEER_MAX_LOOKUPS {
-            let warned = std::mem::replace(&mut state.warned, true);
-            drop(state);
-            if !warned {
+            if warn {
                 tracing::warn!(
                     peer = self.target,
                     lookups = PEER_MAX_LOOKUPS,
                     "name lookups of a raft peer hang; a new one waits until an old one ends"
                 );
             }
-            return Err(None);
+            tokio::select! {
+                () = changed => {}
+                Some(()) = OptionFuture::from(until.map(sleep_until)) => {}
+            }
+        }
+    }
+
+    fn try_next(self: &Arc<Self>) -> LookupDecision {
+        let now = Instant::now();
+        let mut state = self.state();
+        state.discard_expired_answer(now);
+        if let Some(answer) = state.late_answer.take() {
+            return LookupDecision::Ready(NextLookup::Answer(answer.addrs));
+        }
+        if state.running >= PEER_MAX_LOOKUPS {
+            return LookupDecision::Wait {
+                until: None,
+                warn: !std::mem::replace(&mut state.warned, true),
+            };
         }
         if state.running >= PEER_FAST_LOOKUPS {
-            let now = Instant::now();
             if let Some(last) = state.last_slow_start
                 && now < last + PEER_SLOW_LOOKUP_INTERVAL
             {
-                return Err(Some(last + PEER_SLOW_LOOKUP_INTERVAL));
+                return LookupDecision::Wait {
+                    until: Some(last + PEER_SLOW_LOOKUP_INTERVAL),
+                    warn: false,
+                };
             }
             state.last_slow_start = Some(now);
         }
         state.running += 1;
-        Ok(())
+        let id = state.next_id;
+        state.next_id += 1;
+        LookupDecision::Ready(NextLookup::Start(RunningLookup {
+            owner: self.clone(),
+            id,
+        }))
+    }
+}
+
+impl RunningLookup {
+    fn reply(self, addrs: Vec<SocketAddr>) -> LookupReply {
+        if !addrs.is_empty() {
+            let mut state = self.owner.state();
+            if state.newest_answer.is_none_or(|id| id < self.id) {
+                state.newest_answer = Some(self.id);
+                state.late_answer = None;
+            }
+        }
+        LookupReply {
+            running: self,
+            expires: Instant::now() + LATE_ANSWER_TTL,
+            addrs,
+        }
     }
 }
 
@@ -190,13 +279,17 @@ impl tonic::codegen::Service<Name> for PeerResolver {
         let lookup = self.lookup.clone();
         let lookups = self.lookups.clone();
         async move {
-            let running = lookups.start().await;
-            let addrs = tokio::task::spawn_blocking(move || {
-                // The thread holds this, because it outlives a dial that is dropped.
-                let _running = running;
-                lookup(name.as_str())
-            });
-            Ok(addrs.await.map_err(io::Error::other)??.into_iter())
+            match lookups.next().await {
+                NextLookup::Answer(addrs) => Ok(addrs.into_iter()),
+                NextLookup::Start(running) => {
+                    let mut reply = tokio::task::spawn_blocking(move || {
+                        lookup(name.as_str()).map(|addrs| running.reply(addrs))
+                    })
+                    .await
+                    .map_err(io::Error::other)??;
+                    Ok(std::mem::take(&mut reply.addrs).into_iter())
+                }
+            }
         }
         .boxed()
     }
@@ -205,79 +298,62 @@ impl tonic::codegen::Service<Name> for PeerResolver {
 #[cfg(test)]
 mod tests {
     use tokio::time::timeout;
-    use tracing_subscriber::fmt::MakeWriter;
 
     use super::*;
 
-    #[derive(Clone, Default)]
-    struct Log(Arc<Mutex<Vec<u8>>>);
-
-    impl io::Write for Log {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().write(bytes)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
+    async fn start(lookups: &Arc<PeerLookups>) -> RunningLookup {
+        match lookups.next().await {
+            NextLookup::Start(lookup) => lookup,
+            NextLookup::Answer(_) => panic!("no lookup returned an answer"),
         }
     }
 
-    impl MakeWriter<'_> for Log {
-        type Writer = Log;
-        fn make_writer(&self) -> Log {
-            self.clone()
-        }
-    }
-
-    impl Log {
-        fn lines(&self) -> Vec<String> {
-            let bytes = self.0.lock().unwrap().clone();
-            let text = String::from_utf8(bytes).unwrap();
-            text.lines().map(str::to_owned).collect()
-        }
-    }
-
-    /// Start lookups that never end, until no more can start or 100 run. Returns them with the start
-    /// times.
     async fn fill(lookups: &Arc<PeerLookups>) -> Vec<(u64, RunningLookup)> {
         let from = Instant::now();
         let mut running = Vec::new();
-        while running.len() < 100
-            && let Ok(lookup) = timeout(Duration::from_secs(600), lookups.clone().start()).await
-        {
+        for _ in 0..PEER_MAX_LOOKUPS {
+            let lookup = timeout(Duration::from_secs(600), start(lookups))
+                .await
+                .unwrap();
             running.push((from.elapsed().as_secs(), lookup));
         }
         running
     }
 
-    /// 24 lookups start at once and one more each 5 s, up to 40. Then none starts, and the log has
-    /// one warning, whatever the number of calls that wait. A lookup that ends gives its place to
-    /// the next one. When fewer than 24 run, the rules start from the beginning.
+    fn assert_wait_at_limit(lookups: &Arc<PeerLookups>, expected_warn: bool) {
+        assert!(matches!(
+            lookups.try_next(),
+            LookupDecision::Wait { until: None, warn } if warn == expected_warn
+        ));
+    }
+
+    /// The first 24 lookups start immediately, then one starts every 5 s, up to 40. Only the
+    /// first wait at the limit warns. Another warning needs fewer than 24 running lookups first.
     #[tokio::test(start_paused = true)]
     async fn lookups_that_never_end_have_a_slow_rate_and_a_hard_limit() {
-        let log = Log::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(log.clone())
-            .with_ansi(false)
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
         let lookups = PeerLookups::new(7);
-
         let mut running = fill(&lookups).await;
         let starts: Vec<u64> = running.iter().map(|(at, _)| *at).collect();
         let mut expected = vec![0; 24];
         expected.extend((0..16).map(|number| 5 * number));
         assert_eq!(starts, expected);
-        assert!(fill(&lookups).await.is_empty());
-        assert_eq!(log.lines().len(), 1, "{:?}", log.lines());
-        assert!(log.lines()[0].contains("WARN") && log.lines()[0].contains("peer=7 lookups=40"));
+        assert_wait_at_limit(&lookups, true);
+        assert_wait_at_limit(&lookups, false);
+        assert!(
+            timeout(Duration::from_secs(600), start(&lookups))
+                .await
+                .is_err()
+        );
 
         running.pop();
-        running.extend(fill(&lookups).await);
-        assert_eq!((running.len(), log.lines().len()), (40, 1));
+        running.push((0, start(&lookups).await));
+        assert_wait_at_limit(&lookups, false);
 
         running.truncate(23);
-        running.extend(fill(&lookups).await);
-        assert_eq!((running.len(), log.lines().len()), (40, 2));
+        while running.len() < PEER_MAX_LOOKUPS {
+            running.push((0, start(&lookups).await));
+        }
+        assert_wait_at_limit(&lookups, true);
 
         drop(running);
         assert!(lookups.is_idle());
@@ -288,12 +364,31 @@ mod tests {
     async fn a_lookup_at_the_hard_limit_starts_when_an_old_one_ends() {
         let lookups = PeerLookups::new(7);
         let mut running = fill(&lookups).await;
+        tokio::time::advance(PEER_SLOW_LOOKUP_INTERVAL).await;
         let from = Instant::now();
         let end_one = async {
             tokio::time::sleep(Duration::from_secs(3)).await;
             running.pop();
         };
-        let (_lookup, ()) = tokio::join!(lookups.clone().start(), end_one);
+        let (_lookup, ()) = tokio::join!(start(&lookups), end_one);
         assert_eq!(from.elapsed().as_secs(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_answer_is_recent_single_use_and_cannot_replace_a_newer_answer() {
+        let lookups = PeerLookups::new(7);
+        let old_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        let new_addr = SocketAddr::from(([127, 0, 0, 2], 0));
+
+        let old = start(&lookups).await;
+        let new = start(&lookups).await;
+        drop(new.reply(vec![new_addr]));
+        drop(old.reply(vec![old_addr]));
+        assert!(matches!(lookups.next().await, NextLookup::Answer(addrs) if addrs == [new_addr]));
+
+        let next = start(&lookups).await;
+        drop(next.reply(vec![old_addr]));
+        tokio::time::advance(LATE_ANSWER_TTL).await;
+        assert!(matches!(lookups.next().await, NextLookup::Start(_)));
     }
 }

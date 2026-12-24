@@ -49,8 +49,8 @@ pub(super) const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Limit of a complete dial: name lookup, TCP connect and TLS handshake. It is also the limit of
 /// each reconnect that tonic does on a pooled channel. A dial that hangs does not stop a later one,
-/// so this limit only frees its socket. It is long, because a peer must stay reachable if each
-/// lookup is slow. A resolver that asks two dead name servers first needs about 10 s.
+/// so this limit frees its socket. A name lookup can outlast the dial and give the next dial
+/// its answer.
 pub(super) const PEER_DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Age of the newest incomplete dial at which a call starts one more beside it. It is shorter than
@@ -75,7 +75,8 @@ pub(super) const PEER_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(25);
 // One dial.
 // ---------------------------------------------------------------------------
 
-/// Connect to `addr`. Each dial, and each reconnect of its channel, resolves the name again.
+/// Connect to `addr`. A dial or channel reconnect can use one recent answer left by a canceled
+/// dial. Otherwise it resolves the name again.
 async fn dial(
     addr: String,
     tls: Option<ClientTlsConfig>,
@@ -239,6 +240,8 @@ impl PeerNetwork {
         let peer = pool
             .entry(self.pool_key())
             .or_insert_with(|| PeerDials::new(self.target));
+        // Release expired dials before waiting again so their unused lookup replies can be reused.
+        own.retain(|dial| peer.holds(dial));
         let mut look_again = match peer.started.last() {
             Some((at, _)) => *at + PEER_NEXT_DIAL_AFTER,
             None => now,

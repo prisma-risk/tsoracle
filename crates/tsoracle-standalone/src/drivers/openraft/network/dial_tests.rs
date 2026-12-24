@@ -1703,11 +1703,10 @@ async fn a_call_starts_one_more_dial_each_900_ms() {
     }
 }
 
-/// A dial has 30 s. A lookup that ends shortly before that still connects, although many dials
-/// started after it. A lookup that ends later does not.
+/// A lookup that answers after the dial expires can still connect on the next dial.
 #[tokio::test]
-async fn a_lookup_that_ends_within_30_s_connects() {
-    for (answer_at, connects) in [(28, true), (31, false)] {
+async fn a_lookup_that_outlasts_its_dial_still_connects() {
+    for answer_at in [28, 33, 56] {
         let answer_at = Duration::from_secs(answer_at);
         let (peer, addr) = Peer::serve(None).await;
         let names = NameServer::at(addr, true);
@@ -1721,19 +1720,12 @@ async fn a_lookup_that_ends_within_30_s_connects() {
         }
         assert!(from.elapsed() < answer_at + Duration::from_millis(1500));
         names.change(|state| state.released = 1);
-        if connects {
-            without_time(heartbeat(&mut net, VOTE)).await.unwrap();
-        } else {
-            // Each step of the clock gives the late answer real time to lead to a connection.
-            let may_advance = || {
-                std::thread::sleep(NameServer::THREAD_START);
-                true
-            };
-            let call = heartbeat(&mut net, VOTE);
-            let (result, _) = run_clock(call, STEP, may_advance).await;
-            assert_unreachable(result);
-        }
-        assert_eq!(peer.calls(), usize::from(connects));
+        let took = time_to_an_answer(&mut net, |_| true).await;
+        assert!(
+            took < 2 * ELECTION,
+            "the late answer took {took:?} to reach the peer"
+        );
+        assert_eq!(peer.calls(), 1);
         drop(clock);
         tokio::time::resume();
     }
@@ -1896,7 +1888,7 @@ async fn one_more_lookup_goes_to_the_newest_dial() {
 }
 
 /// The pool keeps the entry of a removed peer while one of its lookups hangs, because the entry has
-/// the limit for them. It goes when the lookup ends.
+/// the limit for them. It goes when the last answer expires.
 #[tokio::test]
 async fn a_removed_peer_leaves_the_pool_with_its_last_lookup() {
     let (_peer, addr) = Peer::serve(None).await;
@@ -1918,6 +1910,7 @@ async fn a_removed_peer_leaves_the_pool_with_its_last_lookup() {
     while factory.pool.lock().await.len() > 1 {
         assert!(begun.elapsed() < REAL_LIMIT, "the entry stays in the pool");
         real_pause().await;
+        tokio::time::advance(LATE_ANSWER_TTL).await;
         without_time(heartbeat(&mut other, HEARTBEAT))
             .await
             .unwrap();
