@@ -38,6 +38,7 @@ use tsoracle_proto::v1::tso_service_server::TsoServiceServer;
 
 use crate::bt::Bt;
 use crate::clock::{Clock, SystemClock};
+use crate::leadership_gate::LeadershipGate;
 use crate::service::TsoServiceImpl;
 use crate::serving_core::ServingCore;
 
@@ -268,7 +269,9 @@ impl ServerBuilder {
             return Err(BuildError::LeaseTtlBoundsInvalid);
         }
         let clock = self.clock.unwrap_or_else(|| Arc::new(SystemClock));
+        let reporter = Arc::new(crate::reporter::Reporter::new());
         Ok(Server {
+            leadership: LeadershipGate::new(Arc::clone(&consensus), Arc::clone(&reporter)),
             consensus,
             clock,
             window_ahead: self.window_ahead,
@@ -282,7 +285,7 @@ impl ServerBuilder {
                 self.max_seq_count,
                 self.max_seq_batch_keys,
             )),
-            reporter: Arc::new(crate::reporter::Reporter::new()),
+            reporter,
             #[cfg(any(feature = "tls-rustls", feature = "tls-native"))]
             tls_config: self.tls_config,
         })
@@ -315,6 +318,9 @@ pub struct Server {
     /// gate *synchronously* at shutdown, leaving the watch task's later
     /// `step_down` a harmless idempotent repeat.
     pub(crate) core: Arc<ServingCore>,
+    /// Each answer waits here for a leadership confirmation. It owns the confirmation task, which
+    /// therefore cannot outlive the server.
+    pub(crate) leadership: LeadershipGate,
     pub(crate) reporter: Arc<crate::reporter::Reporter>,
     #[cfg(any(feature = "tls-rustls", feature = "tls-native"))]
     pub(crate) tls_config: Option<tonic::transport::ServerTlsConfig>,
@@ -1377,7 +1383,8 @@ mod tests {
             tsoracle_core::DEFAULT_MAX_SEQ_COUNT,
             tsoracle_core::DEFAULT_MAX_SEQ_BATCH_KEYS,
         ));
-        core.publish_serving();
+        core.begin_serving(1, 1, Epoch(1), Vec::new(), 1)
+            .expect("the window is valid");
 
         let handle: tokio::task::JoinHandle<Result<(), ServerError>> =
             tokio::spawn(async { Ok(()) });
@@ -1415,7 +1422,8 @@ mod tests {
             tsoracle_core::DEFAULT_MAX_SEQ_COUNT,
             tsoracle_core::DEFAULT_MAX_SEQ_BATCH_KEYS,
         ));
-        core.publish_serving();
+        core.begin_serving(1, 1, Epoch(1), Vec::new(), 1)
+            .expect("the window is valid");
 
         let watch_handle: tokio::task::JoinHandle<Result<(), ServerError>> =
             tokio::spawn(async { futures::future::pending().await });

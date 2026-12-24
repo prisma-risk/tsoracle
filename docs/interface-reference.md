@@ -42,17 +42,17 @@ Allocate `count` consecutive timestamps. Only the current leader serves this RPC
 **Success contract:**
 
 - Each issued timestamp packs as `physical_ms << 18 | logical`, where `logical ∈ [logical_start, logical_start + count - 1]`.
-- Across all successful `GetTs` responses from any node since cluster genesis, the packed integer values are strictly increasing and unique — no duplicates and no regression, even across leader transitions.
+- Across all successful `GetTs` responses from any node since cluster genesis, the packed integer values are strictly increasing and unique — no duplicates and no regression, even across leader transitions. If one request ends before another one starts, the second one gets the higher values, also when two different nodes answer. This holds when each node that can lead runs a version with the [leadership confirmation](key-subsystems.md#leadership-confirmation).
 - See [Monotonicity proof](the-allocator.md#monotonicity-proof) for the argument.
 
 **Error statuses returned from `GetTs`:**
 
 | `tonic::Code` | When | Trailer |
 |---|---|---|
-| `FAILED_PRECONDITION` | This node is not currently the leader. | [`tsoracle-leader-hint-bin`](#trailer-tsoracle-leader-hint-bin) |
+| `FAILED_PRECONDITION` | This node is not currently the leader, or it could not [confirm its leadership](key-subsystems.md#leadership-confirmation) with a quorum in time. | [`tsoracle-leader-hint-bin`](#trailer-tsoracle-leader-hint-bin) when this node knows the leader, else none |
 | `INVALID_ARGUMENT` | `count == 0` or `count > LOGICAL_MAX + 1` (i.e. `count > 262_144`). | — |
 | `OUT_OF_RANGE` | The requested grant would exceed the 46-bit `physical_ms` field or the 18-bit logical field. | — |
-| `UNAVAILABLE` | The leader's persist path returned a transient driver error (the window advance did not commit). Clients may retry; `tsoracle-client` does. | — |
+| `UNAVAILABLE` | The leader's persist path returned a transient driver error (the window advance did not commit), and a quorum confirmed the leadership. Clients may retry. A leader without a quorum returns `FAILED_PRECONDITION` instead. | — |
 | `INTERNAL` | A bug-class error: window-exhausted with no extension available, persist hardware failure, or a violated allocator invariant. Clients should not retry without inspection. | — |
 
 `tsoracle-client` filters the `tsoracle-leader-hint-bin` trailer out of `FAILED_PRECONDITION` errors before surfacing the `Status` to caller code (it is consumed as a routing hint, not propagated). Other gRPC clients see the trailer as standard binary metadata.
@@ -73,12 +73,12 @@ Read the current safe-point — the highest `physical_ms` at which any timestamp
 
 **Response contract:**
 
-- **Leaders** return the authoritative current value.
+- **Leaders** return the authoritative current value, after they [confirmed their leadership](key-subsystems.md#leadership-confirmation) with a quorum.
 - **Followers** return `max_safe_physical_ms = 0` and the zero epoch. Target the leader for an authoritative value; followers do not redirect this RPC.
 - A leader that has not yet admitted its first window (cold start before the failover fence completes) also returns `0`.
 - Long-lived pollers should fence stale-leader values by tracking `(epoch_hi, epoch_lo)` and discarding values from a smaller epoch after a larger one.
 
-This RPC does not return `FAILED_PRECONDITION`, and the response carries no trailer.
+A leader that cannot confirm its leadership in time returns the same `FAILED_PRECONDITION` as `GetTs`, with the [`tsoracle-leader-hint-bin`](#trailer-tsoracle-leader-hint-bin) trailer when it knows the new leader. A follower never does.
 
 #### RPC: `GetSeq`
 
@@ -199,7 +199,7 @@ Read the lease-aware safe frontier: `min(unexpired lease ts_upper_bound values, 
 | `epoch_hi` | `uint64` (2) | Upper 64 bits of the leader epoch. |
 | `epoch_lo` | `uint64` (3) | Lower 64 bits of the leader epoch. |
 
-Followers return `frontier_physical_ms = 0` and zero epoch, matching `GetCurrentMaxSafe`; this RPC does not redirect.
+Followers return `frontier_physical_ms = 0` and zero epoch, matching `GetCurrentMaxSafe`. A leader that cannot confirm its leadership in time returns the same `FAILED_PRECONDITION` as `GetTs`.
 
 ### Service: `tsoracle.admin.v1.MembershipAdmin`
 
@@ -207,7 +207,12 @@ See [§ Admin gRPC reference](#admin-grpc-reference) below.
 
 ### Trailer: `tsoracle-leader-hint-bin`
 
-When `GetTs` returns `FAILED_PRECONDITION`, the server attaches a binary metadata trailer named `tsoracle-leader-hint-bin` whose body is the postcard encoding of a `LeaderHint` message.
+When an RPC returns `FAILED_PRECONDITION` because the node does not lead or cannot confirm that it leads, the server can attach a binary metadata trailer named `tsoracle-leader-hint-bin` whose body is the protobuf encoding of a `LeaderHint` message.
+
+When the server sends the trailer depends on the RPC:
+
+- `GetTs`, `GetCurrentMaxSafe` and `GetSafeFrontier` send it only when the node knows the leader. No trailer means that no leader is known yet.
+- `GetSeq`, `GetSeqBatch` and the lease RPCs always send it on a not-leader refusal. When no leader is known, the hint has no `leader_endpoint`. These RPCs return `FAILED_PRECONDITION` also for causes that are not an election, such as a counter overflow or an expired lease, and those have no trailer.
 
 | `LeaderHint` field | Type | Semantics |
 |---|---|---|
@@ -325,7 +330,7 @@ These come from `CommonServeArgs`. Every `serve` mode accepts them with the same
 | Flag | Type | Default | Meaning |
 |---|---|---|---|
 | `--listen` | `SocketAddr` | `127.0.0.1:50551` | Client-facing gRPC listen address (the `TsoService` port). |
-| `--window-ahead` | duration (humantime) | `3s` | How far ahead of wall-clock the leader advances its persisted high-water. Higher values reduce extension frequency at the cost of a larger time-to-live for a stale leader's window. See [Sizing window_ahead](operations.md#sizing-window_ahead). |
+| `--window-ahead` | duration (humantime) | `3s` | How far ahead of wall-clock the leader advances its persisted high-water. Higher values reduce extension frequency at the cost of a larger jump of the timestamps after a failover. See [Sizing window_ahead](operations.md#sizing-window_ahead). |
 | `--failover-advance` | duration | `1s` | How far past the recovered high-water the failover fence advances on leadership gain. Must exceed the worst-case wall-clock skew between leaders. See [Sizing failover_advance](operations.md#sizing-failover_advance). |
 | `--lease-ttl-floor` | duration | `5s` | Lower bound on requested lease TTLs. |
 | `--lease-ttl-ceiling` | duration | `300s` | Upper bound on requested lease TTLs. |

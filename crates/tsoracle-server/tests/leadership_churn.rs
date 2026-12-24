@@ -83,6 +83,11 @@ impl ConsensusDriver for FaultyPersistDriver {
         self.inner.load_high_water().await
     }
 
+    // The default goes through the persist call and would use up the injected fault.
+    async fn confirm_leadership(&self, _epoch: Epoch) -> Result<(), ConsensusError> {
+        Ok(())
+    }
+
     async fn persist_high_water(&self, at_least: u64, epoch: Epoch) -> Result<u64, ConsensusError> {
         let call = self.persists_observed.fetch_add(1, Ordering::SeqCst) + 1;
         if call == self.inject_on_call
@@ -160,6 +165,11 @@ impl ConsensusDriver for StalePersistDriver {
 
     async fn load_high_water(&self) -> Result<u64, ConsensusError> {
         self.inner.load_high_water().await
+    }
+
+    // The default goes through the persist call, which this driver answers wrongly on purpose.
+    async fn confirm_leadership(&self, _epoch: Epoch) -> Result<(), ConsensusError> {
+        Ok(())
     }
 
     async fn persist_high_water(&self, at_least: u64, epoch: Epoch) -> Result<u64, ConsensusError> {
@@ -259,7 +269,7 @@ async fn discarded_high_water_fence_recovers_on_next_leader_event() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn extend_window_maps_not_leader_to_failed_precondition_with_hint() {
+async fn extend_window_maps_not_leader_to_a_refusal_without_a_hint() {
     let in_memory = Arc::new(InMemoryDriver::new());
     let faulty = Arc::new(FaultyPersistDriver::new(
         in_memory.clone(),
@@ -284,15 +294,9 @@ async fn extend_window_maps_not_leader_to_failed_precondition_with_hint() {
         tonic::Code::FailedPrecondition,
         "got status: {status:?}"
     );
-    let hint = tsoracle_server::__priv_decode_leader_hint(&status)
-        .expect("leader hint metadata must be present");
-    // We did not set an endpoint, so the hint endpoint is None — but the
-    // metadata itself MUST exist so clients know this is a redirectable error.
-    assert!(hint.leader_endpoint.is_none());
-    // The service-layer step-down does not propagate NotLeader's `observed`
-    // epoch into the hint: the persist path that fences a stale leader returns
-    // Fenced (which does carry it), so #244 scoped epoch propagation there.
-    assert!(hint.leader_epoch.is_none());
+    // The node knows no leader, so there must be no hint: older clients wait
+    // for the election only when the refusal has no trailer.
+    assert!(tsoracle_server::__priv_decode_leader_hint(&status).is_none());
 
     // Allocator must have been cleared (no current epoch).
     wait_until_not_serving(&mut booted.state_rx).await;
@@ -312,7 +316,7 @@ async fn extend_window_maps_not_leader_to_failed_precondition_with_hint() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn extend_window_maps_fenced_to_failed_precondition_with_hint() {
+async fn extend_window_maps_fenced_to_a_refusal_without_a_hint() {
     let in_memory = Arc::new(InMemoryDriver::new());
     let faulty = Arc::new(FaultyPersistDriver::new(
         in_memory.clone(),
@@ -334,20 +338,19 @@ async fn extend_window_maps_fenced_to_failed_precondition_with_hint() {
         .expect_err("should fail with fenced during extension");
 
     assert_eq!(status.code(), tonic::Code::FailedPrecondition);
-    let hint = tsoracle_server::__priv_decode_leader_hint(&status)
-        .expect("leader hint metadata must be present for Fenced");
-
-    // Fenced { current: Epoch(2) } names the epoch that fenced us. The hint
-    // must carry it so the client can validate its next leader against it,
-    // rather than dropping it as a bare FAILED_PRECONDITION redirect.
-    let (hi, lo) = Epoch(2).to_wire();
-    assert_eq!(
-        hint.leader_epoch,
-        Some(tsoracle_proto::v1::EpochWire { hi, lo }),
-        "Fenced hint must propagate the current (new-leader) epoch"
-    );
+    // Fenced { current: Epoch(2) } names the epoch that fenced us, but not its
+    // leader. The epoch goes to the observers of the server. A client can only
+    // wait, so its refusal has no hint.
+    assert!(tsoracle_server::__priv_decode_leader_hint(&status).is_none());
 
     wait_until_not_serving(&mut booted.state_rx).await;
+    assert!(matches!(
+        *booted.state_rx.borrow(),
+        ServingState::NotServing {
+            leader_endpoint: None,
+            leader_epoch: Some(Epoch(2)),
+        }
+    ));
 
     booted.shutdown().await.unwrap();
 }

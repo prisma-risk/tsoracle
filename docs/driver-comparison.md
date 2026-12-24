@@ -66,11 +66,12 @@ A third driver, `paxos`, is removed. See [The Paxos driver is removed](deploymen
 
 ### The `ConsensusDriver` trait surface
 
-Both drivers implement [`ConsensusDriver`](consensus-integration.md), defined at `crates/tsoracle-consensus/src/driver.rs`. The trait has three required methods plus two optional dense-sequence methods:
+Both drivers implement [`ConsensusDriver`](consensus-integration.md), defined at `crates/tsoracle-consensus/src/driver.rs`. The trait has three required methods, one confirmation method with a default, and optional dense-sequence and lease methods:
 
 - `leadership_events() -> Stream<LeaderState>` — emits `Leader { epoch }` / `Follower { leader_endpoint, leader_epoch }` / `NotServing` transitions.
 - `load_high_water() -> Result<u64>` — read the durable high-water mark.
 - `persist_high_water(at_least, epoch) -> Result<u64>` — write the high-water mark; result is the actual persisted value (monotonic).
+- `confirm_leadership(epoch) -> Result<()>` — prove that a quorum still accepts this node as the leader of `epoch`. Each answer of the server waits for it. `file` answers at once, because its directory lock admits one process. `openraft` sends one heartbeat round and writes nothing.
 - `load_dense_seq(key) -> Result<u64>` and `advance_dense(key, count, expected_epoch) -> Result<u64>` — back `GetSeq`. Both default to `Err(ConsensusError::DenseUnsupported)` (mapped to gRPC `UNIMPLEMENTED`); a driver opts into dense sequences by overriding them.
 
 The trait is location-agnostic: it does not specify who names peers or who opens peer sockets. Each driver makes those decisions independently.

@@ -172,6 +172,11 @@ pub struct Reporter {
     pub fence_transient_retries: ReporterCounter,
     pub fence_latency: ReporterHistogram,
 
+    // leadership confirmation
+    pub leadership_confirmations: ReporterCounter,
+    pub leadership_confirmation_latency: ReporterHistogram,
+    pub leadership_confirmation_refusals: ReporterCounter,
+
     // window
     pub window_extensions: ReporterCounter,
     pub window_extension_latency: ReporterHistogram,
@@ -214,6 +219,15 @@ impl Reporter {
                 "tsoracle.leader_transition.fence_transient_retries.total",
             ),
             fence_latency: ReporterHistogram::new("tsoracle.leader_transition.fence_latency"),
+            leadership_confirmations: ReporterCounter::new(
+                "tsoracle.leadership.confirmations.total",
+            ),
+            leadership_confirmation_latency: ReporterHistogram::new(
+                "tsoracle.leadership.confirmation_latency",
+            ),
+            leadership_confirmation_refusals: ReporterCounter::new(
+                "tsoracle.leadership.confirmation_refusals.total",
+            ),
             window_extensions: ReporterCounter::new("tsoracle.window.extensions.total"),
             window_extension_latency: ReporterHistogram::new("tsoracle.window.extension_latency"),
             ignored_commits: IgnoredCommitsByReason::new(),

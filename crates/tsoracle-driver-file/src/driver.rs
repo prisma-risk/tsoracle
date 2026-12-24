@@ -441,6 +441,11 @@ impl ConsensusDriver for FileDriver {
         Ok(self.state.load(Ordering::Acquire))
     }
 
+    /// The directory lock admits one process, so no other leader can exist while this driver lives.
+    async fn confirm_leadership(&self, _epoch: Epoch) -> Result<(), ConsensusError> {
+        Ok(())
+    }
+
     async fn persist_high_water(
         &self,
         at_least: u64,

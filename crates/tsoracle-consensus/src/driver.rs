@@ -127,6 +127,43 @@ pub trait ConsensusDriver: Send + Sync + 'static {
     /// and may ignore `epoch`.
     async fn persist_high_water(&self, at_least: u64, epoch: Epoch) -> Result<u64, ConsensusError>;
 
+    /// Prove that this node still led `epoch` at some moment after this call started.
+    ///
+    /// The server calls this before it lets an answer out: each timestamp, each lease answer and
+    /// each safe bound waits for a confirmation that started after its request came. Without it, a
+    /// leader that is cut off from its peers keeps answering from its open window while a newer
+    /// leader answers with higher timestamps.
+    ///
+    /// **Contract — quorum evidence:** `Ok(())` means that, after the call started, a quorum still
+    /// accepted this node as the leader of `epoch`. A quorum of any later election shares a member
+    /// with that quorum, so no later leader existed before the call. Evidence from before the call,
+    /// such as a clock-based leader lease, is not enough. A single-node driver whose storage admits
+    /// one owner can answer `Ok(())` at once.
+    ///
+    /// **Contract — epoch binding:** a node that lost its leadership and won it again leads a later
+    /// epoch, and a newer leader can have answered in between. Such a call must fail, with
+    /// [`ConsensusError::Fenced`] or [`ConsensusError::NotLeader`]. Any error makes the server
+    /// refuse the waiting requests as a non-leader does. It never makes the server step down.
+    ///
+    /// **Contract — cancellation and concurrency:** the server drops the call after about 1.5 s,
+    /// and it runs at most one call per epoch at a time. A call can run at the same time as
+    /// `persist_high_water`.
+    ///
+    /// **Default:** a linearized [`load_high_water`](Self::load_high_water), and then an advance to
+    /// the loaded value under `epoch`. The advance changes no durable value. The load makes this
+    /// node see each leadership change that was complete when the call started, because a new
+    /// leader commits its fence before it serves. The advance then goes through the epoch fence of
+    /// the driver. The default is thus as strong as that fence: it is correct for each driver that
+    /// compares `epoch` in [`persist_high_water`](Self::persist_high_water), and for each
+    /// single-node driver. A replicated driver that ignores `epoch` there must override this method
+    /// and compare the epoch itself, because the default cannot see that the node lost the
+    /// leadership and won it again. The default costs two consensus round trips, so a replicated
+    /// driver with a cheaper quorum check should also override it.
+    async fn confirm_leadership(&self, epoch: Epoch) -> Result<(), ConsensusError> {
+        let stored = self.load_high_water().await?;
+        self.persist_high_water(stored, epoch).await.map(|_| ())
+    }
+
     /// Read a key's durably-committed dense counter (0 if absent). Linearized,
     /// like `load_high_water`. Default: unsupported.
     async fn load_dense_seq(&self, key: &tsoracle_core::SeqKey) -> Result<u64, ConsensusError> {
@@ -136,8 +173,17 @@ pub trait ConsensusDriver: Send + Sync + 'static {
 
     /// Durable, linearized fetch-add for one key. Lazily creates the key at 0 on
     /// first use. Commits `seq[key] += count` and returns the pre-advance value
-    /// as the block start. `expected_epoch` fences a stale proposer. Default:
-    /// unsupported.
+    /// as the block start. Default: unsupported.
+    ///
+    /// `expected_epoch` is the epoch that the caller believed it led when it issued the call. It is
+    /// not always a fence. A driver can compare it with its current epoch and return
+    /// [`ConsensusError::Fenced`], but a caller must not depend on this. The openraft driver
+    /// ignores it: the committed log gives each advance its own place, so two blocks of a key never
+    /// overlap, and a node that does not lead cannot commit an advance. An advance from an older
+    /// epoch thus succeeds when the node leads again. The file driver has one owner, whose epoch
+    /// never changes, so it ignores the argument too. A driver whose storage does not refuse the
+    /// write of a replaced leader by itself must compare the epoch in the same atomic step as the
+    /// advance.
     async fn advance_dense(
         &self,
         key: &tsoracle_core::SeqKey,
@@ -151,7 +197,8 @@ pub trait ConsensusDriver: Send + Sync + 'static {
     /// Atomic, linearized multi-key fetch-add: advances each `(key, count)` and
     /// returns the per-key pre-advance block starts in request order. All-or-
     /// nothing — a cardinality or overflow rejection advances no key. Lazily
-    /// creates absent keys at 0. `expected_epoch` fences a stale proposer.
+    /// creates absent keys at 0. `expected_epoch` has the same meaning as in
+    /// [`advance_dense`](Self::advance_dense), and a driver can ignore it.
     /// Default: unsupported.
     async fn advance_dense_batch(
         &self,
@@ -194,6 +241,47 @@ mod tests {
     use super::*;
     use futures::StreamExt;
     use futures::stream;
+
+    /// A driver that leads epoch 2 and fences its writes by epoch.
+    struct Fencing;
+
+    #[async_trait::async_trait]
+    impl ConsensusDriver for Fencing {
+        fn leadership_events(&self) -> Pin<Box<dyn Stream<Item = LeaderState> + Send>> {
+            Box::pin(stream::once(async {
+                LeaderState::Leader { epoch: Epoch(2) }
+            }))
+        }
+        async fn load_high_water(&self) -> Result<u64, ConsensusError> {
+            Ok(9)
+        }
+        async fn persist_high_water(
+            &self,
+            at_least: u64,
+            epoch: Epoch,
+        ) -> Result<u64, ConsensusError> {
+            assert_eq!(at_least, 9, "the default must not move the high-water");
+            if epoch == Epoch(2) {
+                Ok(at_least)
+            } else {
+                Err(ConsensusError::Fenced {
+                    expected: epoch,
+                    current: Epoch(2),
+                })
+            }
+        }
+    }
+
+    #[test]
+    fn default_confirmation_is_bound_to_the_epoch() {
+        futures::executor::block_on(async {
+            assert!(Fencing.confirm_leadership(Epoch(2)).await.is_ok());
+            assert!(matches!(
+                Fencing.confirm_leadership(Epoch(1)).await,
+                Err(ConsensusError::Fenced { .. })
+            ));
+        });
+    }
 
     struct Dummy;
 
@@ -244,6 +332,10 @@ mod tests {
                 driver.persist_high_water(42, Epoch(7)).await.unwrap(),
                 42,
                 "persist returns the at_least argument unchanged",
+            );
+            assert!(
+                driver.confirm_leadership(Epoch(7)).await.is_ok(),
+                "default confirm_leadership goes through load and persist",
             );
             // The dense methods are not overridden by `Dummy`, so these exercise
             // the trait's default bodies, which report the capability as absent.

@@ -87,6 +87,11 @@ impl ConsensusDriver for StampedeProbeDriver {
         self.inner.load_high_water().await
     }
 
+    // The default goes through the persist call, which this driver counts.
+    async fn confirm_leadership(&self, _epoch: Epoch) -> Result<(), ConsensusError> {
+        Ok(())
+    }
+
     async fn persist_high_water(&self, at_least: u64, epoch: Epoch) -> Result<u64, ConsensusError> {
         self.persist_calls.fetch_add(1, Ordering::SeqCst);
         if !self.persist_delay.is_zero() {

@@ -32,8 +32,13 @@
 use async_trait::async_trait;
 use openraft::RaftMetrics;
 use openraft::RaftTypeConfig;
-use openraft::type_config::alias::WatchReceiverOf;
+use openraft::ServerState;
+use openraft::async_runtime::watch::WatchReceiver;
+use openraft::type_config::TypeConfigExt;
+use openraft::type_config::alias::{InstantOf, WatchReceiverOf};
+use openraft::vote::RaftTerm;
 use tsoracle_consensus::ConsensusError;
+use tsoracle_core::Epoch;
 
 /// Host that knows how to read and advance the TSO high-water mark via openraft.
 ///
@@ -60,6 +65,25 @@ pub trait OpenraftHighWaterHost: Send + Sync + 'static {
     /// expected to issue an `ensure_linearizable` barrier before reading their
     /// underlying state machine if reads should reflect all committed writes.
     async fn current_high_water(&self) -> Result<u64, ConsensusError>;
+
+    /// Prove that a quorum still followed this node, as the leader of `term`, at some moment after
+    /// this call started. Fail if the node leads another term: a newer leader can have answered in
+    /// between. See `ConsensusDriver::confirm_leadership` for the full contract.
+    ///
+    /// The default does a linearizable read, which makes openraft send a new heartbeat round, and
+    /// then waits for the metrics to show the acknowledgement. One metrics value holds the role,
+    /// the term and the time of the newest heartbeat that a quorum acknowledged. A value that shows
+    /// this node as the leader of `term`, with an acknowledged heartbeat that is newer than the
+    /// start of the call, is thus a proof by itself, also when the metrics are behind. The default
+    /// is correct for each host whose [`metrics`](Self::metrics) come from its raft.
+    ///
+    /// A host that owns a `Raft` can override this with `Raft::get_read_linearizer` and compare the
+    /// term of `noop_log_id()`, as the bundled standalone host does. That needs no metrics update.
+    async fn confirm_leadership(&self, term: u64) -> Result<(), ConsensusError> {
+        let started = <Self::Config as TypeConfigExt>::now();
+        self.current_high_water().await?;
+        wait_for_quorum_after::<Self::Config>(self.metrics(), term, started).await
+    }
 
     /// Submit a "bump to at_least" proposal through the host's raft log and
     /// return the new high-water value after apply. The state machine must
@@ -118,13 +142,61 @@ pub trait OpenraftHighWaterHost: Send + Sync + 'static {
     }
 }
 
+/// Wait until the metrics show that a quorum acknowledged a heartbeat that this node sent after
+/// `started` as the leader of `term`.
+async fn wait_for_quorum_after<C: RaftTypeConfig>(
+    mut metrics: WatchReceiverOf<C, RaftMetrics<C>>,
+    term: u64,
+    started: InstantOf<C>,
+) -> Result<(), ConsensusError> {
+    loop {
+        if quorum_acked_after(&metrics.borrow_watched(), term, started)? {
+            return Ok(());
+        }
+        if metrics.changed().await.is_err() {
+            return Err(ConsensusError::PermanentDriver(
+                "the raft metrics channel is closed".into(),
+            ));
+        }
+    }
+}
+
+/// Read one metrics value. An error means that the leadership of `term` is over.
+fn quorum_acked_after<C: RaftTypeConfig>(
+    metrics: &RaftMetrics<C>,
+    term: u64,
+    started: InstantOf<C>,
+) -> Result<bool, ConsensusError> {
+    let current = metrics
+        .current_term
+        .as_u64()
+        .map(|current_term| Epoch(u128::from(current_term)));
+    let expected = Epoch(u128::from(term));
+    match current {
+        Some(current) if current != expected => {
+            return Err(ConsensusError::Fenced { expected, current });
+        }
+        Some(_) if metrics.state == ServerState::Leader => {}
+        _ => return Err(ConsensusError::NotLeader { observed: current }),
+    }
+    // The only voter is a quorum by itself. openraft records no acknowledgement for it.
+    if metrics
+        .membership_config
+        .voter_ids()
+        .eq([metrics.id.clone()])
+    {
+        return Ok(true);
+    }
+    // An equal time does not prove the order of the send and the start of the call.
+    Ok(metrics
+        .last_quorum_acked
+        .is_some_and(|acked| acked.into_inner() > started))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::type_config::TypeConfig;
-    use openraft::RaftMetrics;
-    use openraft::type_config::TypeConfigExt;
-    use openraft::type_config::alias::WatchReceiverOf;
 
     /// A host backed *only* by a metrics watch receiver — it owns no
     /// `Raft<TypeConfig, HighWaterStateMachine>`. This is the piggy-back shape
@@ -208,5 +280,68 @@ mod tests {
                 .is_err()
         );
         assert!(host.current_dense_seq(&key).await.is_err());
+    }
+
+    /// The metrics of node 1 in a cluster of three voters, as the leader of `term`, with `acked` as
+    /// the send time of the newest heartbeat that a quorum acknowledged.
+    fn leader_metrics(term: u64, acked: Option<InstantOf<TypeConfig>>) -> RaftMetrics<TypeConfig> {
+        let voters = std::collections::BTreeSet::from([1u64, 2, 3]);
+        let nodes = voters
+            .iter()
+            .map(|id| (*id, crate::type_config::OpenraftPeer::default()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let mut metrics = RaftMetrics::<TypeConfig>::new_initial(1u64);
+        metrics.state = ServerState::Leader;
+        metrics.current_term = term;
+        metrics.membership_config = std::sync::Arc::new(openraft::StoredMembership::new(
+            None,
+            openraft::Membership::new(vec![voters], nodes).expect("valid membership"),
+        ));
+        metrics.last_quorum_acked = acked.map(openraft::metrics::SerdeInstant::new);
+        metrics
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn default_confirmation_waits_for_a_heartbeat_after_its_start() {
+        let started = <TypeConfig as TypeConfigExt>::now();
+        let (metrics_tx, rx) =
+            <TypeConfig as TypeConfigExt>::watch_channel(leader_metrics(4, Some(started)));
+        let host = MetricsOnlyHost { rx };
+        let mut confirmation = host.confirm_leadership(4);
+        assert!(
+            futures::poll!(&mut confirmation).is_pending(),
+            "a heartbeat that is not newer than the call proves nothing",
+        );
+
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        let acked = <TypeConfig as TypeConfigExt>::now();
+        openraft::async_runtime::watch::WatchSender::send(
+            &metrics_tx,
+            leader_metrics(4, Some(acked)),
+        )
+        .expect("the host holds a receiver");
+        confirmation.await.expect("a quorum acknowledged term 4");
+    }
+
+    #[tokio::test]
+    async fn default_confirmation_refuses_another_term() {
+        let (_tx, rx) = <TypeConfig as TypeConfigExt>::watch_channel(leader_metrics(6, None));
+        let host = MetricsOnlyHost { rx };
+        assert!(matches!(
+            host.confirm_leadership(4).await,
+            Err(ConsensusError::Fenced { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn default_confirmation_refuses_a_follower() {
+        let mut metrics = leader_metrics(4, None);
+        metrics.state = ServerState::Follower;
+        let (_tx, rx) = <TypeConfig as TypeConfigExt>::watch_channel(metrics);
+        let host = MetricsOnlyHost { rx };
+        assert!(matches!(
+            host.confirm_leadership(4).await,
+            Err(ConsensusError::NotLeader { .. })
+        ));
     }
 }

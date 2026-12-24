@@ -202,6 +202,11 @@ impl ConsensusDriver for StallableDriver {
         self.inner.load_high_water().await
     }
 
+    // The default goes through the persist call, whose stalls belong to the tests.
+    async fn confirm_leadership(&self, _epoch: Epoch) -> Result<(), ConsensusError> {
+        Ok(())
+    }
+
     async fn persist_high_water(&self, at_least: u64, epoch: Epoch) -> Result<u64, ConsensusError> {
         let call_idx = self.persist_calls.fetch_add(1, Ordering::SeqCst);
         let mut was_stalled = false;
@@ -337,6 +342,11 @@ impl ConsensusDriver for FaultyDriver {
 
     async fn load_high_water(&self) -> Result<u64, ConsensusError> {
         self.inner.load_high_water().await
+    }
+
+    // The default goes through the persist call and would use up an injected fault.
+    async fn confirm_leadership(&self, _epoch: Epoch) -> Result<(), ConsensusError> {
+        Ok(())
     }
 
     async fn persist_high_water(&self, at_least: u64, epoch: Epoch) -> Result<u64, ConsensusError> {

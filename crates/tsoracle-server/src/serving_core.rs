@@ -32,12 +32,17 @@
 //!    method on the guard returned by [`ServingCore::extension_slot`], which
 //!    already holds `extension_lock`. There is no other way to reach the read
 //!    lock, so the order cannot be inverted.
-//! 2. Clearing the allocator and publishing `NotServing` happen together, clear
-//!    *before* publish, so a racing `try_grant` never sees `Serving` together
-//!    with a still-leader allocator at a stale epoch. Enforced by construction:
-//!    [`ServingCore::step_down`] and [`ServingCore::enter_fencing`] are the only
-//!    ways to clear the allocator (there is no standalone clear primitive), and
-//!    both bake in the order, so no call site can invert it.
+//! 2. The epoch in the allocator is the serving state. It is the last thing that
+//!    a node sets when it begins to serve, and the first thing that it clears
+//!    when it stops. A reader that finds an epoch thus knows from this one read
+//!    that the lease table and the sequence gate belong to that epoch, and a
+//!    `serving` flag that disagrees with the epoch cannot exist. Enforced by
+//!    construction: [`ServingCore::begin_serving`] is the only way to set the
+//!    epoch, [`ServingCore::step_down`] and [`ServingCore::enter_fencing`] are
+//!    the only ways to clear it, and each one bakes in the order. A transition
+//!    holds the lock of the lease table from its first step to its last one, so
+//!    two transitions cannot interleave. `ServingState` tells observers about
+//!    the change after it happened.
 //! 3. [`ServingCore::step_down`] does **not** take `extension_gate.write()`.
 //!    Doing so would deadlock against in-flight extensions holding the read
 //!    lock and awaiting `persist_high_water`.
@@ -117,40 +122,42 @@ impl ServingCore {
         }
     }
 
-    /// Current safe-point in physical-millisecond units, matching the
-    /// `GetCurrentMaxSafeResponse.max_safe_physical_ms` contract: the highest
-    /// physical_ms such that any timestamp issued at or before this physical_ms
-    /// is durably backed by the persisted window. Returns `0` when this node
-    /// is not the leader, or before the leader admits its first window.
-    pub(crate) fn current_max_safe_physical_ms(&self) -> u64 {
-        let Some(persisted) = self.allocator.lock().committed_high_water() else {
-            return 0;
-        };
-        let window_ms = self.window_ahead.as_millis() as u64;
-        persisted.saturating_sub(window_ms + 1)
-    }
-
-    /// Current leader epoch, or `None` when not the leader. Mirrors
-    /// `Allocator::epoch` for the service layer (which holds `Arc<ServingCore>`
-    /// and has no direct allocator handle).
-    pub(crate) fn current_epoch(&self) -> Option<Epoch> {
+    /// The epoch that this node serves, or `None` when it does not serve
+    /// (invariant 2). This is the fast NOT_LEADER gate of every call.
+    pub(crate) fn serving_epoch(&self) -> Option<Epoch> {
         self.allocator.lock().epoch()
     }
 
+    /// Current safe-point in physical-millisecond units, matching the
+    /// `GetCurrentMaxSafeResponse.max_safe_physical_ms` contract: the highest
+    /// physical_ms such that any timestamp issued at or before this physical_ms
+    /// is durably backed by the persisted window. Comes with the epoch that it
+    /// belongs to, or is `None` when this node does not serve.
+    pub(crate) fn current_max_safe_physical_ms(&self) -> Option<(Epoch, u64)> {
+        let (epoch, persisted) = served_high_water(&self.allocator.lock())?;
+        let window_ms = self.window_ahead.as_millis() as u64;
+        Some((epoch, persisted.saturating_sub(window_ms + 1)))
+    }
+
     /// Safe frontier in physical-millisecond units:
-    /// `min(min over unexpired lease bounds, committed_high_water)`.
+    /// `min(min over unexpired lease bounds, committed_high_water)`. Comes with
+    /// the epoch that it belongs to, or is `None` when this node does not serve.
     ///
     /// The direct term is the allocator's durable ceiling for direct issuance;
     /// a frozen lease bound stalls the frontier at that bound until expiry,
     /// then the frontier advances past it.
-    pub(crate) fn safe_frontier_physical_ms(&self, now_ms: u64) -> u64 {
-        let Some(high_water) = self.allocator.lock().committed_high_water() else {
-            return 0;
-        };
-        match self.lease_table.lock().min_unexpired_bound(now_ms) {
+    ///
+    /// Reads the epoch and the high-water under the table lock, as
+    /// [`lease_table_at`](Self::lease_table_at) does, so the two bounds are from
+    /// the same epoch.
+    pub(crate) fn safe_frontier_physical_ms(&self, now_ms: u64) -> Option<(Epoch, u64)> {
+        let table = self.lease_table.lock();
+        let (epoch, high_water) = served_high_water(&self.allocator.lock())?;
+        let frontier = match table.min_unexpired_bound(now_ms) {
             Some(bound) => high_water.min(bound),
             None => high_water,
-        }
+        };
+        Some((epoch, frontier))
     }
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<ServingState> {
@@ -161,29 +168,35 @@ impl ServingCore {
         self.state_tx.borrow().clone()
     }
 
-    /// Non-cloning serving check for the hot-path NOT_LEADER gate. Borrows the
-    /// watch value and inspects the variant in place, where `serving_state`
-    /// would clone (and the caller then discard) a whole `ServingState`. The
-    /// gate only needs the yes/no answer; the rejected path re-reads through
-    /// `serving_state` to build the redirect hint, where cloning the
-    /// leader-endpoint `String` into the response is unavoidable regardless.
-    pub(crate) fn is_serving(&self) -> bool {
-        matches!(&*self.state_tx.borrow(), ServingState::Serving)
-    }
-
-    pub(crate) fn publish_serving(&self) {
-        self.state_tx.send_replace(ServingState::Serving);
-    }
-
-    pub(crate) fn publish_not_serving(
+    /// Begin to serve `epoch` with the window `[serving_floor, committed_ceiling]`
+    /// and the durable `leases`.
+    ///
+    /// The allocator comes last of the three (invariant 2): from the moment
+    /// that a reader finds the epoch, everything else of that epoch is in place.
+    /// After an error the node does not serve.
+    pub(crate) fn begin_serving(
         &self,
-        leader_endpoint: Option<PeerEndpoint>,
-        leader_epoch: Option<Epoch>,
-    ) {
-        self.state_tx.send_replace(ServingState::NotServing {
-            leader_endpoint,
-            leader_epoch,
-        });
+        serving_floor: u64,
+        committed_ceiling: u64,
+        epoch: Epoch,
+        leases: Vec<LeaseRecord>,
+        now_ms: u64,
+    ) -> Result<(), CoreError> {
+        // PhysicalMs wrap at the ServingCore boundary — the per-parameter
+        // PHYSICAL_MS_MAX check that used to live inside the allocator now
+        // lives in PhysicalMs::try_new and surfaces here.
+        let serving_floor = PhysicalMs::try_new(serving_floor)?;
+        let committed_ceiling = PhysicalMs::try_new(committed_ceiling)?;
+        let mut table = self.lease_table.lock();
+        table.seed(leases, now_ms);
+        // The dense gate tracks the same epoch as the allocator: `get_seq` and
+        // `get_ts` must be fenced in lockstep.
+        self.seq_allocator.lock().become_leader(epoch);
+        self.allocator
+            .lock()
+            .become_leader(serving_floor, committed_ceiling, epoch)?;
+        self.state_tx.send_replace(ServingState::Serving);
+        Ok(())
     }
 
     /// Step down in response to authoritative evidence the current epoch is no
@@ -199,9 +212,10 @@ impl ServingCore {
         leader_endpoint: Option<PeerEndpoint>,
         leader_epoch: Option<Epoch>,
     ) {
+        let mut table = self.lease_table.lock();
         self.allocator.lock().step_down();
         self.seq_allocator.lock().step_down();
-        self.lease_table.lock().clear();
+        table.clear();
         self.state_tx.send_replace(ServingState::NotServing {
             leader_endpoint,
             leader_epoch,
@@ -226,51 +240,36 @@ impl ServingCore {
         self.allocator.lock().try_grant(now_ms, count)
     }
 
-    pub(crate) fn seed_on_leadership_gained(
-        &self,
-        serving_floor: u64,
-        committed_ceiling: u64,
-        epoch: Epoch,
-    ) -> Result<(), CoreError> {
-        // PhysicalMs wrap at the ServingCore boundary — the per-parameter
-        // PHYSICAL_MS_MAX check that used to live inside the allocator now
-        // lives in PhysicalMs::try_new and surfaces here.
-        let serving_floor = PhysicalMs::try_new(serving_floor)?;
-        let committed_ceiling = PhysicalMs::try_new(committed_ceiling)?;
-        self.allocator
-            .lock()
-            .become_leader(serving_floor, committed_ceiling, epoch)?;
-        // Mirror leadership gain on the dense gate so get_seq requests track
-        // the same epoch as get_ts: both paths must be fenced in lockstep.
-        self.seq_allocator.lock().become_leader(epoch);
-        Ok(())
-    }
-
-    pub(crate) fn seed_leases(&self, records: Vec<LeaseRecord>, now_ms: u64) {
-        self.lease_table.lock().seed(records, now_ms);
-    }
-
+    /// What an acquire of `holder` would do to the table of `epoch`. Refuses with
+    /// `NotLeader` when the node does not serve `epoch`, as do the two decisions
+    /// below: a decision from another table is not an answer.
     pub(crate) fn lease_prepare_acquire(
         &self,
         holder: &[u8],
         holder_epoch: u64,
+        epoch: Epoch,
         now_ms: u64,
-    ) -> Result<AcquireDecision, LeaseError> {
-        self.lease_table
-            .lock()
-            .prepare_acquire(holder, holder_epoch, now_ms)
+    ) -> Result<Result<AcquireDecision, LeaseError>, CoreError> {
+        Ok(self
+            .lease_table_at(epoch)?
+            .prepare_acquire(holder, holder_epoch, now_ms))
     }
 
     pub(crate) fn lease_prepare_renew(
         &self,
         lease_id: u64,
+        epoch: Epoch,
         now_ms: u64,
-    ) -> Result<LeaseRecord, LeaseError> {
-        self.lease_table.lock().prepare_renew(lease_id, now_ms)
+    ) -> Result<Result<LeaseRecord, LeaseError>, CoreError> {
+        Ok(self.lease_table_at(epoch)?.prepare_renew(lease_id, now_ms))
     }
 
-    pub(crate) fn lease_prepare_release(&self, lease_id: u64) -> Option<LeaseRecord> {
-        self.lease_table.lock().prepare_release(lease_id)
+    pub(crate) fn lease_prepare_release(
+        &self,
+        lease_id: u64,
+        epoch: Epoch,
+    ) -> Result<Option<LeaseRecord>, CoreError> {
+        Ok(self.lease_table_at(epoch)?.prepare_release(lease_id))
     }
 
     /// The full live lease set a mutation would leave behind, projected from the table as `epoch` established it. This is the set handed to `persist_leases`, which replaces the durable set wholesale.
@@ -315,7 +314,7 @@ impl ServingCore {
 
     /// Lock the lease table for a read or mutation that is only valid at `epoch`, refusing with `NotLeader` once the allocator has moved on.
     ///
-    /// The epoch check MUST run under the table lock. Checked before the lock, a step-down interleaving between check and use would let a commit re-insert records into the just-cleared follower table, or a projection read that cleared table. Under the lock the guard is airtight because `step_down` clears the allocator's epoch BEFORE it takes this lock to clear the table: either the check observes the cleared epoch and refuses, or the caller's work completes first and the step-down's clear follows it. The nested order (table, then allocator) is unique to this function. Every other path takes the two locks sequentially, never nested, so it cannot invert against anything.
+    /// The epoch check MUST run under the table lock. Checked before the lock, a step-down interleaving between check and use would let a commit re-insert records into the just-cleared follower table, or a projection read that cleared table. Under the lock the guard is airtight because `step_down` and `begin_serving` hold this lock for the whole transition: either the check observes the cleared epoch and refuses, or the caller's work completes first and the step-down's clear follows it. Every path that holds both locks takes the table first and the allocator second, so the order cannot invert.
     fn lease_table_at(&self, epoch: Epoch) -> Result<MutexGuard<'_, LeaseTable>, CoreError> {
         let table = self.lease_table.lock();
         if self.allocator.lock().epoch() != Some(epoch) {
@@ -369,6 +368,11 @@ impl ServingCore {
     pub(crate) async fn drain_barrier_write(&self) -> RwLockWriteGuard<'_, ()> {
         self.extension_gate.write().await
     }
+}
+
+/// The served epoch and its durable high-water, from one lock of the allocator.
+fn served_high_water(allocator: &Allocator) -> Option<(Epoch, u64)> {
+    Some((allocator.epoch()?, allocator.committed_high_water()?))
 }
 
 /// RAII guard holding `extension_lock`. The only way to obtain the extension
@@ -434,6 +438,9 @@ impl<'a> ExtensionSlot<'a> {
         core.extension_gate.read().await
     }
 }
+
+#[cfg(test)]
+mod stopped_change;
 
 #[cfg(test)]
 mod tests {
@@ -535,34 +542,94 @@ mod tests {
     }
 
     #[test]
-    fn is_serving_tracks_state_in_lockstep_with_serving_state() {
-        // The hot-path gate reads `is_serving` in place of cloning a
+    fn serving_epoch_tracks_state_in_lockstep_with_serving_state() {
+        // The hot-path gate reads `serving_epoch` in place of cloning a
         // `ServingState`; it must agree with `serving_state`'s variant across
-        // every transition. Fresh core is NotServing -> false; publish_serving
-        // -> true; step_down -> false again.
+        // every transition. Fresh core is NotServing -> none; begin_serving
+        // -> its epoch; step_down -> none again.
         let core = ServingCore::new(
             Duration::from_secs(3),
             tsoracle_core::DEFAULT_MAX_SEQ_COUNT,
             tsoracle_core::DEFAULT_MAX_SEQ_BATCH_KEYS,
         );
-        assert!(!core.is_serving(), "fresh core is NotServing");
+        assert_eq!(core.serving_epoch(), None, "fresh core is NotServing");
         assert!(matches!(
             core.serving_state(),
             ServingState::NotServing { .. }
         ));
 
-        core.publish_serving();
-        assert!(
-            core.is_serving(),
-            "publish_serving must flip is_serving true"
-        );
+        core.begin_serving(1_000, 5_000, Epoch(3), Vec::new(), 1_000)
+            .expect("seed must succeed (ceiling >= floor)");
+        assert_eq!(core.serving_epoch(), Some(Epoch(3)));
         assert!(matches!(core.serving_state(), ServingState::Serving));
 
         core.step_down(
             Some(PeerEndpoint::try_from("leader:9000").unwrap()),
             Some(Epoch(1)),
         );
-        assert!(!core.is_serving(), "step_down must flip is_serving false");
+        assert_eq!(core.serving_epoch(), None, "step_down must end the epoch");
+    }
+
+    #[test]
+    fn failed_begin_does_not_serve() {
+        let core = ServingCore::new(
+            Duration::from_secs(3),
+            tsoracle_core::DEFAULT_MAX_SEQ_COUNT,
+            tsoracle_core::DEFAULT_MAX_SEQ_BATCH_KEYS,
+        );
+        core.begin_serving(5_000, 1_000, Epoch(3), vec![lease_record(1_000)], 1_000)
+            .expect_err("the ceiling is below the floor");
+        assert_eq!(core.serving_epoch(), None);
+        assert!(matches!(
+            core.serving_state(),
+            ServingState::NotServing { .. }
+        ));
+        assert_eq!(core.safe_frontier_physical_ms(1_000), None);
+    }
+
+    /// Epoch 1 has no lease. Each later epoch has one with the bound `epoch * 10`, far below its
+    /// high-water `epoch * 1_000`. A frontier that mixes two epochs, or an epoch with a table that
+    /// is not seeded yet or cleared already, does not have the value of its own epoch.
+    #[test]
+    fn safe_bounds_never_mix_two_epochs() {
+        const LAST: u64 = 2_000;
+        let core = ServingCore::new(
+            Duration::ZERO,
+            tsoracle_core::DEFAULT_MAX_SEQ_COUNT,
+            tsoracle_core::DEFAULT_MAX_SEQ_BATCH_KEYS,
+        );
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for epoch in 1..=LAST {
+                    core.enter_fencing();
+                    let leases = (epoch > 1).then(|| LeaseRecord {
+                        ts_upper_bound: epoch * 10,
+                        ..lease_record(1)
+                    });
+                    core.begin_serving(
+                        epoch * 1_000,
+                        epoch * 1_000,
+                        Epoch(epoch.into()),
+                        leases.into_iter().collect(),
+                        1,
+                    )
+                    .expect("the window is valid");
+                }
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Some((Epoch(epoch), frontier)) = core.safe_frontier_physical_ms(1) {
+                    let epoch = epoch as u64;
+                    let expected = if epoch == 1 { 1_000 } else { epoch * 10 };
+                    assert_eq!(frontier, expected, "the frontier of epoch {epoch}");
+                }
+                if let Some((Epoch(epoch), safe)) = core.current_max_safe_physical_ms() {
+                    assert_eq!(safe, epoch as u64 * 1_000 - 1, "the bound of epoch {epoch}");
+                }
+            }
+        });
+        assert_eq!(core.serving_epoch(), Some(Epoch(LAST.into())));
     }
 
     #[test]
@@ -585,7 +652,7 @@ mod tests {
             tsoracle_core::DEFAULT_MAX_SEQ_COUNT,
             tsoracle_core::DEFAULT_MAX_SEQ_BATCH_KEYS,
         );
-        core.seed_on_leadership_gained(1_000, 5_000, Epoch(3))
+        core.begin_serving(1_000, 5_000, Epoch(3), Vec::new(), 1_000)
             .expect("seed must succeed (ceiling >= floor)");
         let grant = core.try_grant(1_000, 1).expect("grant must succeed");
         assert_eq!(grant.epoch(), Epoch(3));
@@ -603,7 +670,7 @@ mod tests {
             tsoracle_core::DEFAULT_MAX_SEQ_COUNT,
             tsoracle_core::DEFAULT_MAX_SEQ_BATCH_KEYS,
         );
-        core.seed_on_leadership_gained(1_000, 5_000, Epoch(3))
+        core.begin_serving(1_000, 5_000, Epoch(3), Vec::new(), 1_000)
             .expect("seed must succeed (ceiling >= floor)");
         assert!(core.try_grant(1_000, 1).is_ok(), "seeded core must grant");
 
@@ -644,7 +711,7 @@ mod tests {
             tsoracle_core::DEFAULT_MAX_SEQ_COUNT,
             tsoracle_core::DEFAULT_MAX_SEQ_BATCH_KEYS,
         );
-        core.seed_on_leadership_gained(1_000, 5_000, Epoch(3))
+        core.begin_serving(1_000, 5_000, Epoch(3), Vec::new(), 1_000)
             .expect("seed must succeed (ceiling >= floor)");
 
         core.lease_commit(Some(lease_record(1_000)), None, None, Epoch(3), 1_000)
@@ -662,7 +729,7 @@ mod tests {
             tsoracle_core::DEFAULT_MAX_SEQ_COUNT,
             tsoracle_core::DEFAULT_MAX_SEQ_BATCH_KEYS,
         );
-        core.seed_on_leadership_gained(1_000, 5_000, Epoch(3))
+        core.begin_serving(1_000, 5_000, Epoch(3), Vec::new(), 1_000)
             .expect("seed must succeed (ceiling >= floor)");
         core.step_down(None, None);
 
@@ -689,7 +756,7 @@ mod tests {
                 tsoracle_core::DEFAULT_MAX_SEQ_COUNT,
                 tsoracle_core::DEFAULT_MAX_SEQ_BATCH_KEYS,
             ));
-            core.seed_on_leadership_gained(1_000, 5_000, Epoch(3))
+            core.begin_serving(1_000, 5_000, Epoch(3), Vec::new(), 1_000)
                 .expect("seed must succeed (ceiling >= floor)");
 
             let stepper = {
@@ -722,7 +789,7 @@ mod tests {
             tsoracle_core::DEFAULT_MAX_SEQ_COUNT,
             tsoracle_core::DEFAULT_MAX_SEQ_BATCH_KEYS,
         );
-        core.seed_on_leadership_gained(1_000, 5_000, Epoch(3))
+        core.begin_serving(1_000, 5_000, Epoch(3), Vec::new(), 1_000)
             .expect("seed must succeed (ceiling >= floor)");
         core.lease_commit(Some(lease_record(1_000)), None, None, Epoch(3), 1_000)
             .expect("commit at the current epoch must apply");
@@ -750,7 +817,7 @@ mod tests {
             tsoracle_core::DEFAULT_MAX_SEQ_COUNT,
             tsoracle_core::DEFAULT_MAX_SEQ_BATCH_KEYS,
         );
-        core.seed_on_leadership_gained(1_000, 5_000, Epoch(3))
+        core.begin_serving(1_000, 5_000, Epoch(3), Vec::new(), 1_000)
             .expect("seed must succeed (ceiling >= floor)");
         core.lease_commit(Some(lease_record(1_000)), None, None, Epoch(3), 1_000)
             .expect("commit at the current epoch must apply");

@@ -40,7 +40,14 @@
 //! absorbed by the apply-time `max`. Both outcomes preserve correctness
 //! without a term-based pre-check.
 //!
-//! `persist_leases(_, epoch)` is the exception. It replaces the durable lease set wholesale, so there is no monotone merge to absorb a stale write. The epoch travels in the `SetLeases` entry as the expected raft term, and the state machine applies the set only when the entry's log id carries that term.
+//! `confirm_leadership(epoch)` compares the epoch with the raft term, because an answer from an old
+//! term is wrong also when the node leads again: the host proves that a quorum still follows this
+//! node in exactly that term.
+//!
+//! `persist_leases(_, epoch)` is the other exception. It replaces the durable lease set wholesale,
+//! so there is no monotone merge to absorb a stale write. The epoch travels in the `SetLeases`
+//! entry as the expected raft term, and the state machine applies the set only when the entry's log
+//! id carries that term.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -106,6 +113,11 @@ where
     /// Read the durably-persisted high-water mark via the host.
     async fn load_high_water(&self) -> Result<u64, ConsensusError> {
         self.host.current_high_water().await
+    }
+
+    /// Prove via the host that a quorum still follows this node in the term behind `epoch`.
+    async fn confirm_leadership(&self, epoch: Epoch) -> Result<(), ConsensusError> {
+        self.host.confirm_leadership(raft_term(epoch)?).await
     }
 
     /// Submit a "bump to at_least" proposal via the host.
@@ -198,14 +210,18 @@ where
                 active,
             });
         }
-        // Epochs this driver publishes are raft terms widened from u64, so anything wider was never issued by it.
-        let expected_term = u64::try_from(epoch.0).map_err(|_| {
-            ConsensusError::PermanentDriver(
-                format!("lease epoch {epoch:?} is not a raft term issued by this driver").into(),
-            )
-        })?;
-        self.host.submit_set_leases(expected_term, live).await
+        self.host.submit_set_leases(raft_term(epoch)?, live).await
     }
+}
+
+/// The raft term behind an epoch. Epochs that this driver publishes are raft terms widened from
+/// `u64`, so it never issued a wider one.
+fn raft_term(epoch: Epoch) -> Result<u64, ConsensusError> {
+    u64::try_from(epoch.0).map_err(|_| {
+        ConsensusError::PermanentDriver(
+            format!("epoch {epoch:?} is not a raft term issued by this driver").into(),
+        )
+    })
 }
 
 /// Build a `'static` `Stream<Item = LeaderState>` from an owned host handle.

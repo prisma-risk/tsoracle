@@ -15,9 +15,11 @@ service TsoService {
   // stamped with the leader's `epoch_hi`/`epoch_lo`.
   //
   // Only the current leader serves this RPC. A non-leader returns
-  // `FAILED_PRECONDITION` with a `tsoracle-leader-hint-bin` binary metadata
-  // trailer carrying a postcard-encoded `LeaderHint` (see below); clients
-  // re-route to the hinted leader and retry.
+  // `FAILED_PRECONDITION`. When it knows the leader, it adds a
+  // `tsoracle-leader-hint-bin` binary metadata trailer carrying a
+  // protobuf-encoded `LeaderHint` (see below); clients re-route to the hinted
+  // leader and retry. Without the trailer no leader is known yet; clients wait
+  // and retry.
   rpc GetTs(GetTsRequest) returns (GetTsResponse);
 
   // Read the current safe-point. Safe-point is the highest physical-millisecond
@@ -25,7 +27,9 @@ service TsoService {
   // backed by the leader's persisted window. External coordinators poll this
   // RPC to fence reads/writes that depend on a durable timestamp watermark.
   //
-  // - Leaders return the authoritative current value.
+  // - Leaders return the authoritative current value. A leader that cannot
+  //   confirm its leadership with a quorum returns the same
+  //   `FAILED_PRECONDITION` as `GetTs`.
   // - Followers return 0; target the leader for an authoritative value.
   // - A response of zero also means the leader has not yet admitted a window
   //   (cold start before the first persist).
@@ -39,8 +43,10 @@ service TsoService {
   // even across leader transitions or restarts.
   //
   // Only the current leader serves this RPC; a non-leader returns
-  // `FAILED_PRECONDITION` with the same `tsoracle-leader-hint-bin` trailer
-  // as `GetTs`. This RPC is non-idempotent: a committed advance that is not
+  // `FAILED_PRECONDITION` with the `tsoracle-leader-hint-bin` trailer. Unlike
+  // `GetTs`, it always sends the trailer, also when it knows no leader: other
+  // causes of `FAILED_PRECONDITION` here are not an election, and only the
+  // trailer tells them apart. This RPC is non-idempotent: a committed advance that is not
   // delivered to the client is a spent (but non-duplicate) ordinal block —
   // clients must treat an ambiguous failure as `SeqUncertain` and not retry.
   rpc GetSeq(GetSeqRequest) returns (GetSeqResponse);
@@ -84,7 +90,7 @@ service TsoService {
   // (active or superseded) and the issued-but-unleased high-water (the
   // allocator's committed high-water). Generalizes GetCurrentMaxSafe; same
   // follower behavior — followers return 0 with a zero epoch, and the leader
-  // answers authoritatively.
+  // answers authoritatively or returns the same FAILED_PRECONDITION.
   rpc GetSafeFrontier(GetSafeFrontierRequest) returns (GetSafeFrontierResponse);
 }
 
@@ -168,9 +174,12 @@ message GetSeqBatchResponse {
 }
 
 // Carried in the `tsoracle-leader-hint-bin` binary metadata trailer when the
-// server returns FAILED_PRECONDITION from GetTs because it is not currently
-// the leader. The body is postcard-encoded; the client filters this trailer
-// out before exposing the gRPC `Status` to user code.
+// server returns FAILED_PRECONDITION because it is not currently the leader.
+// The body is protobuf-encoded; the client filters this trailer out before
+// exposing the gRPC `Status` to user code.
+//
+// A hint without a `leader_endpoint` says the same as no trailer: the server
+// does not lead and knows no leader yet. A client waits and retries.
 message LeaderHint {
   // Scheme-less `host:port` of the leader's TsoService endpoint as known to
   // this node. Absent when the node has no leader information yet (cold start,
@@ -180,7 +189,8 @@ message LeaderHint {
   // Leader epoch as a single nested message, so its presence implies both
   // halves: the hint either carries a complete epoch or none. Bundling the
   // halves makes a half-populated (corrupt) epoch unrepresentable on the
-  // wire and in the generated Rust types.
+  // wire and in the generated Rust types. The epoch ranks the endpoint of the
+  // same hint. Without an endpoint it has no use for a client.
   optional EpochWire leader_epoch = 2;
 }
 

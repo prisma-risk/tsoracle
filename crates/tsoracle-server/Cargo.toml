@@ -75,6 +75,10 @@ name = "leader_watch"
 required-features = ["test-fakes"]
 
 [[test]]
+name = "refusals"
+required-features = ["test-support"]
+
+[[test]]
 name = "embedded_router"
 required-features = ["test-support"]
 

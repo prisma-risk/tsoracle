@@ -24,9 +24,9 @@
 // #[PerformanceCriticalPath]
 
 use std::sync::Arc;
-use tonic::{Request, Response, Status};
+use tonic::{Code, Request, Response, Status};
 use tsoracle_consensus::ConsensusError;
-use tsoracle_core::{CommitOutcome, CoreError, Epoch, PeerEndpoint};
+use tsoracle_core::{CommitOutcome, CoreError, Epoch, PeerEndpoint, WindowGrant};
 use tsoracle_proto::v1::{
     AcquireLeaseRequest, AcquireLeaseResponse, EpochWire, GetCurrentMaxSafeRequest,
     GetCurrentMaxSafeResponse, GetSafeFrontierRequest, GetSafeFrontierResponse, GetSeqBatchRequest,
@@ -35,7 +35,8 @@ use tsoracle_proto::v1::{
     SeqGrantEntry, tso_service_server::TsoService,
 };
 
-use crate::leader_hint::not_leader_status;
+use crate::leader_hint::{not_leader_status, redirect_status};
+use crate::leadership_gate::Ticket;
 use crate::persist_disposition::{PersistDisposition, classify};
 use crate::server::{Server, ServingState};
 
@@ -111,6 +112,39 @@ pub(crate) fn core_status(error: CoreError) -> Status {
     }
 }
 
+/// The refusal of a node that does not lead, for the sequence and lease calls. These calls use
+/// `FAILED_PRECONDITION` also for other reasons, so the trailer is always present and marks this
+/// one, also when the node knows no leader.
+pub(crate) fn not_leader(server: &Server) -> Status {
+    not_leader_status(&server.reporter, leader_hint_from(server))
+}
+
+/// The refusal of a node that does not lead, for the calls whose `FAILED_PRECONDITION` has no
+/// other meaning. It has a trailer only when the node can name the leader.
+fn redirect(server: &Server) -> Status {
+    redirect_status(&server.reporter, leader_hint_from(server))
+}
+
+/// Wait until a quorum confirmed the leadership that `ticket` names, and give `refusal` otherwise.
+///
+/// The refusal is the one of a node that does not lead, so a client goes to another endpoint. The
+/// node does not step down: a lost quorum does not prove that its epoch is over, and only a
+/// leadership event can make it serve again.
+pub(crate) async fn await_confirmation(
+    server: &Server,
+    ticket: Ticket,
+    refusal: fn(&Server) -> Status,
+) -> Result<(), Status> {
+    if ticket.confirmed().await {
+        return Ok(());
+    }
+    server
+        .reporter
+        .leadership_confirmation_refusals
+        .increment(1);
+    Err(refusal(server))
+}
+
 pub struct TsoServiceImpl {
     pub(crate) server: Arc<Server>,
 }
@@ -133,86 +167,65 @@ impl TsoService for TsoServiceImpl {
         // single-extend-retry call still counts exactly once.
         self.server.reporter.get_ts_requests.increment(1);
 
-        // Fast NOT_LEADER gate. `is_serving` answers the gate without cloning a
+        // Fast NOT_LEADER gate. `serving_epoch` answers the gate without cloning a
         // `ServingState`; only the rejected path re-reads (via `leader_hint_from`)
         // to build the redirect hint. The two reads are not atomic, but the hint
-        // is best-effort either way — this mirrors the NotLeader arm below, which
-        // also re-reads after `try_grant`.
-        if !self.server.core.is_serving() {
-            return Err(not_leader_status(
-                &self.server.reporter,
-                leader_hint_from(&self.server),
-            ));
+        // is best-effort either way.
+        let Some(epoch) = self.server.core.serving_epoch() else {
+            return Err(redirect(&self.server));
+        };
+
+        // The answer waits for the grant and for a leadership confirmation that starts after this
+        // point. The two run at the same time, so a window extension adds no second round trip.
+        // The order between them is free: the confirmation proves that no newer leader existed when
+        // the request came, and each grant of this epoch is below the floor of every newer leader.
+        // A grant whose confirmation fails is dropped here, and its timestamps are never used.
+        let ticket = self.server.leadership.enroll(epoch);
+        //
+        // A failure of the driver is not the answer until the confirmation has its verdict. The
+        // usual cause of such a failure is a leader without a quorum whose window ended. The client
+        // must then wait for the next leader, as for each other refusal of that leader. Only when a
+        // quorum confirms the leadership is the driver itself the cause.
+        let allocation = async {
+            match self.allocate(count).await {
+                Err(failure) if failure.code() == Code::Unavailable => Ok(Err(failure)),
+                other => other.map(Ok),
+            }
+        };
+        let (allocation, ()) = tokio::try_join!(
+            allocation,
+            await_confirmation(&self.server, ticket, redirect)
+        )?;
+        let grant = allocation?;
+        if grant.epoch() != epoch {
+            // The node lost its leadership and won it again after the request enrolled. The
+            // confirmation does not cover the epoch of this grant.
+            return Err(redirect(&self.server));
         }
 
-        // At most two attempts: the first may return WindowExhausted, in which
-        // case we extend the window and retry once. Every error other than a
-        // first-attempt WindowExhausted — and NotLeader, which needs a metadata
-        // trailer core_status cannot attach — routes through the single
-        // exhaustive CoreError -> Status mapping in `core_status`, so a new
-        // variant compiles and is handled here without editing this match. A
-        // second WindowExhausted (the extension did not help — a driver bug)
-        // therefore surfaces as `core_status`'s Internal mapping.
-        //
-        // This is a divergent `loop` (no `break`, only `return`/`continue`) so
-        // it has type `!` and needs no trailing expression: the `attempt`
-        // counter bounds it to two iterations, and the second iteration's
-        // WindowExhausted falls through the guard into the `core_status` arm
-        // rather than continuing.
-        // Sample the wall clock once for the whole get_ts. The retry's
-        // try_grant and the extension's would_grant / try_prepare all observe
-        // this single instant, so the would_grant recheck predicts the retry
-        // try_grant exactly. Re-reading the clock per call let it advance
-        // between the recheck and the retry, exhausting a zero-slack (small
-        // window_ahead) window — a timing race that surfaced intermittently as
-        // `Internal "window exhausted"`.
-        let now_ms = self.server.clock.now_ms();
-        let mut attempt = 0;
-        loop {
-            let outcome = self.server.core.try_grant(now_ms, count);
-            match outcome {
-                Ok(grant) => {
-                    self.server.reporter.get_ts_success.increment(1);
-                    self.server
-                        .reporter
-                        .timestamps_issued
-                        .increment(u64::from(grant.count()));
-                    let (epoch_hi, epoch_lo) = grant.epoch().to_wire();
-                    return Ok(Response::new(GetTsResponse {
-                        physical_ms: grant.physical_ms(),
-                        logical_start: grant.logical_start(),
-                        count: grant.count(),
-                        epoch_hi,
-                        epoch_lo,
-                    }));
-                }
-                Err(CoreError::NotLeader) => {
-                    return Err(not_leader_status(
-                        &self.server.reporter,
-                        leader_hint_from(&self.server),
-                    ));
-                }
-                Err(CoreError::WindowExhausted) if attempt == 0 => {
-                    self.extend_window(now_ms, count).await?;
-                    attempt += 1;
-                    continue;
-                }
-                Err(other) => return Err(core_status(other)),
-            }
-        }
+        self.server.reporter.get_ts_success.increment(1);
+        self.server
+            .reporter
+            .timestamps_issued
+            .increment(u64::from(grant.count()));
+        let (epoch_hi, epoch_lo) = grant.epoch().to_wire();
+        Ok(Response::new(GetTsResponse {
+            physical_ms: grant.physical_ms(),
+            logical_start: grant.logical_start(),
+            count: grant.count(),
+            epoch_hi,
+            epoch_lo,
+        }))
     }
 
     async fn get_current_max_safe(
         &self,
         _request: Request<GetCurrentMaxSafeRequest>,
     ) -> Result<Response<GetCurrentMaxSafeResponse>, Status> {
-        let max_safe_physical_ms = self.server.core.current_max_safe_physical_ms();
-        let (epoch_hi, epoch_lo) = self
-            .server
-            .core
-            .current_epoch()
-            .unwrap_or(Epoch::ZERO)
-            .to_wire();
+        let (max_safe_physical_ms, epoch) = self
+            .confirmed_bound(self.server.core.current_max_safe_physical_ms())
+            .await?;
+        let (epoch_hi, epoch_lo) = epoch.to_wire();
         Ok(Response::new(GetCurrentMaxSafeResponse {
             max_safe_physical_ms,
             epoch_hi,
@@ -228,12 +241,12 @@ impl TsoService for TsoServiceImpl {
 
         self.server.reporter.get_seq_requests.increment(1);
 
-        if !self.server.core.is_serving() {
-            return Err(not_leader_status(
-                &self.server.reporter,
-                leader_hint_from(&self.server),
-            ));
-        }
+        // The epoch lets a driver refuse the advance of a leader that is over by then. A driver
+        // that gives each block its place in one log, such as openraft, ignores it on purpose: the
+        // order of the log already makes each block unique.
+        let Some(epoch) = self.server.core.serving_epoch() else {
+            return Err(not_leader(&self.server));
+        };
 
         // Core gate: leadership + key/count validation. NotLeader → redirect.
         let seq_key = match self.server.core.seq_validate(&key, count) {
@@ -255,16 +268,6 @@ impl TsoService for TsoServiceImpl {
                 ));
             }
             Err(other) => return Err(Status::internal(other.to_string())),
-        };
-
-        let epoch = match self.server.core.current_epoch() {
-            Some(e) => e,
-            None => {
-                return Err(not_leader_status(
-                    &self.server.reporter,
-                    leader_hint_from(&self.server),
-                ));
-            }
         };
 
         match self
@@ -346,12 +349,12 @@ impl TsoService for TsoServiceImpl {
 
         self.server.reporter.get_seq_batch_requests.increment(1);
 
-        if !self.server.core.is_serving() {
-            return Err(not_leader_status(
-                &self.server.reporter,
-                leader_hint_from(&self.server),
-            ));
-        }
+        // The epoch lets a driver refuse the advance of a leader that is over by then. A driver
+        // that gives each block its place in one log, such as openraft, ignores it on purpose: the
+        // order of the log already makes each block unique.
+        let Some(epoch) = self.server.core.serving_epoch() else {
+            return Err(not_leader(&self.server));
+        };
 
         // Batch-shape validation (pre-commit, all INVALID_ARGUMENT).
         if entries.is_empty() {
@@ -403,16 +406,6 @@ impl TsoService for TsoServiceImpl {
                 Err(other) => return Err(Status::internal(other.to_string())),
             }
         }
-
-        let epoch = match self.server.core.current_epoch() {
-            Some(e) => e,
-            None => {
-                return Err(not_leader_status(
-                    &self.server.reporter,
-                    leader_hint_from(&self.server),
-                ));
-            }
-        };
 
         match self
             .server
@@ -525,13 +518,10 @@ impl TsoService for TsoServiceImpl {
         _request: Request<GetSafeFrontierRequest>,
     ) -> Result<Response<GetSafeFrontierResponse>, Status> {
         let now_ms = self.server.clock.now_ms();
-        let frontier_physical_ms = self.server.core.safe_frontier_physical_ms(now_ms);
-        let (epoch_hi, epoch_lo) = self
-            .server
-            .core
-            .current_epoch()
-            .unwrap_or(Epoch::ZERO)
-            .to_wire();
+        let (frontier_physical_ms, epoch) = self
+            .confirmed_bound(self.server.core.safe_frontier_physical_ms(now_ms))
+            .await?;
+        let (epoch_hi, epoch_lo) = epoch.to_wire();
         Ok(Response::new(GetSafeFrontierResponse {
             frontier_physical_ms,
             epoch_hi,
@@ -541,6 +531,61 @@ impl TsoService for TsoServiceImpl {
 }
 
 impl TsoServiceImpl {
+    /// Answer with a safe bound under a confirmed leadership. `bound` is the bound with the epoch
+    /// that it belongs to, both from one read after the request came.
+    ///
+    /// A node that does not serve answers `0`, the bound that promises nothing. It needs no
+    /// confirmation, because `0` is not above the bound of any leader.
+    async fn confirmed_bound(&self, bound: Option<(Epoch, u64)>) -> Result<(u64, Epoch), Status> {
+        let Some((epoch, value)) = bound else {
+            return Ok((0, Epoch::ZERO));
+        };
+        // The confirmation starts after the read, so the node still led when it read the bound.
+        let ticket = self.server.leadership.enroll(epoch);
+        await_confirmation(&self.server, ticket, redirect).await?;
+        Ok((value, epoch))
+    }
+
+    /// Take `count` timestamps from the window, and extend the window once if it is exhausted.
+    async fn allocate(&self, count: u32) -> Result<WindowGrant, Status> {
+        // At most two attempts: the first may return WindowExhausted, in which
+        // case we extend the window and retry once. Every error other than a
+        // first-attempt WindowExhausted — and NotLeader, which needs a metadata
+        // trailer core_status cannot attach — routes through the single
+        // exhaustive CoreError -> Status mapping in `core_status`, so a new
+        // variant compiles and is handled here without editing this match. A
+        // second WindowExhausted (the extension did not help — a driver bug)
+        // therefore surfaces as `core_status`'s Internal mapping.
+        //
+        // This is a divergent `loop` (no `break`, only `return`/`continue`) so
+        // it has type `!` and needs no trailing expression: the `attempt`
+        // counter bounds it to two iterations, and the second iteration's
+        // WindowExhausted falls through the guard into the `core_status` arm
+        // rather than continuing.
+        // Sample the wall clock once for the whole request. The retry's
+        // try_grant and the extension's would_grant / try_prepare all observe
+        // this single instant, so the would_grant recheck predicts the retry
+        // try_grant exactly. Re-reading the clock per call let it advance
+        // between the recheck and the retry, exhausting a zero-slack (small
+        // window_ahead) window — a timing race that surfaced intermittently as
+        // `Internal "window exhausted"`.
+        let now_ms = self.server.clock.now_ms();
+        let mut attempt = 0;
+        loop {
+            let outcome = self.server.core.try_grant(now_ms, count);
+            match outcome {
+                Ok(grant) => return Ok(grant),
+                Err(CoreError::NotLeader) => return Err(redirect(&self.server)),
+                Err(CoreError::WindowExhausted) if attempt == 0 => {
+                    self.extend_window(now_ms, count).await?;
+                    attempt += 1;
+                    continue;
+                }
+                Err(other) => return Err(core_status(other)),
+            }
+        }
+    }
+
     /// Extend the window with single-flight coalescing.
     ///
     /// `extension_lock` (a `tokio::sync::Mutex`) is acquired first so only one
@@ -552,10 +597,10 @@ impl TsoServiceImpl {
     /// `try_grant` exactly (a coarser check could skip an extension that the
     /// outer retry still actually needs).
     ///
-    /// `now_ms` is the single wall-clock sample taken by `get_ts` for the whole
+    /// `now_ms` is the single wall-clock sample taken by `allocate` for the whole
     /// operation. Both the recheck and the prepare use it (rather than re-reading
     /// the clock) so the would_grant predicate matches the retry try_grant at the
-    /// same logical instant — see the sampling comment in `get_ts`.
+    /// same logical instant — see the sampling comment in `allocate`.
     async fn extend_window(&self, now_ms: u64, count: u32) -> Result<(), Status> {
         // Single-flight gate: serialize peer extenders so consensus is hit once
         // per stampede, not once per stampeder. The slot holds `extension_lock`.
@@ -563,7 +608,7 @@ impl TsoServiceImpl {
 
         // Recheck-after-acquire: a peer extender may have run prepare → persist →
         // commit while we waited for the slot. If the outer try_grant retry would
-        // now succeed, skip the consensus round-trip. Uses get_ts's single
+        // now succeed, skip the consensus round-trip. Uses allocate's single
         // `now_ms` sample so the predicate matches the retry try_grant.
         if slot.would_grant(now_ms, count) {
             return Ok(());
@@ -579,15 +624,7 @@ impl TsoServiceImpl {
             match slot.prepare_extension(now_ms, self.server.window_ahead.as_millis() as u64) {
                 Ok(prepared) => prepared,
                 // Lost leadership between the outer fast-gate check and here.
-                // Surface as a leader redirect (with the hint the serving-state
-                // channel knows about), not a bare FAILED_PRECONDITION without
-                // metadata.
-                Err(CoreError::NotLeader) => {
-                    return Err(not_leader_status(
-                        &self.server.reporter,
-                        leader_hint_from(&self.server),
-                    ));
-                }
+                Err(CoreError::NotLeader) => return Err(redirect(&self.server)),
                 Err(other) => return Err(core_status(other)),
             };
         // Count and time only the consensus round-trip itself: the
@@ -619,16 +656,12 @@ impl TsoServiceImpl {
                 // try_grant calls keep serving from a fenced epoch, even
                 // briefly, is the wrong tradeoff for a TSO. step_down clears
                 // the allocator and publishes NotServing under the single
-                // transition API; leader_hint_from then snapshots that
-                // freshly-published state for the redirect. `fenced_by` is the
-                // epoch the client can validate its next leader against —
-                // present for Fenced, absent for NotLeader.
+                // transition API. `fenced_by` is the newer epoch — present for
+                // Fenced, absent for NotLeader. It names no leader, so the
+                // refusal has no hint until a leadership event brings one.
                 PersistDisposition::SteppedDown { fenced_by } => {
                     self.server.core.step_down(None, fenced_by);
-                    return Err(not_leader_status(
-                        &self.server.reporter,
-                        leader_hint_from(&self.server),
-                    ));
+                    return Err(redirect(&self.server));
                 }
                 // Transient driver failure: storage hiccup, peer transport
                 // flap, quorum momentarily lost. Tell the client it MAY retry;
@@ -760,7 +793,7 @@ mod tests {
             .clock(std::sync::Arc::new(crate::SystemClock))
             .build()
             .unwrap();
-        server.core.publish_not_serving(
+        server.core.step_down(
             Some(PeerEndpoint::try_from("other-node:9000").unwrap()),
             Some(Epoch(7)),
         );
@@ -770,7 +803,10 @@ mod tests {
         assert_eq!(hint.leader_epoch, Some(EpochWire { hi, lo }));
 
         // The Serving branch flips endpoint and epoch to None.
-        server.core.publish_serving();
+        server
+            .core
+            .begin_serving(1, 1, Epoch(8), Vec::new(), 1)
+            .unwrap();
         let hint = leader_hint_from(&server);
         assert!(hint.leader_endpoint.is_none());
         assert!(hint.leader_epoch.is_none());
@@ -789,5 +825,117 @@ mod tests {
         assert_eq!(wire_epoch(Some(cross)), Some(EpochWire { hi, lo }));
 
         assert_eq!(wire_epoch(None), None);
+    }
+
+    /// Leads one epoch, but no quorum answers it.
+    struct NoQuorumDriver {
+        window_extends: bool,
+    }
+
+    #[tonic::async_trait]
+    impl tsoracle_consensus::ConsensusDriver for NoQuorumDriver {
+        fn leadership_events(
+            &self,
+        ) -> std::pin::Pin<Box<dyn futures::Stream<Item = tsoracle_consensus::LeaderState> + Send>>
+        {
+            Box::pin(futures::stream::empty())
+        }
+
+        async fn load_high_water(&self) -> Result<u64, ConsensusError> {
+            Ok(0)
+        }
+
+        async fn persist_high_water(&self, at_least: u64, _: Epoch) -> Result<u64, ConsensusError> {
+            if self.window_extends {
+                Ok(at_least)
+            } else {
+                Err(ConsensusError::TransientDriver("no quorum".into()))
+            }
+        }
+
+        async fn confirm_leadership(&self, _: Epoch) -> Result<(), ConsensusError> {
+            Err(ConsensusError::TransientDriver("no quorum".into()))
+        }
+    }
+
+    /// A leader without a quorum cannot extend its window. The client must wait for the next
+    /// leader, as before the end of the window, and not read a driver failure.
+    #[tokio::test(start_paused = true)]
+    async fn leader_without_a_quorum_refuses_after_the_end_of_its_window() {
+        let server = Server::builder()
+            .consensus_driver(Arc::new(NoQuorumDriver {
+                window_extends: false,
+            }))
+            .clock(Arc::new(crate::test_fakes::MockClock::new(9_000)))
+            .build()
+            .unwrap();
+        server
+            .core
+            .begin_serving(1_000, 5_000, Epoch(3), Vec::new(), 9_000)
+            .unwrap();
+        let service = TsoServiceImpl {
+            server: Arc::new(server),
+        };
+
+        let refusal = service
+            .get_ts(Request::new(GetTsRequest { count: 1 }))
+            .await
+            .expect_err("the window is over");
+        assert_eq!(refusal.code(), Code::FailedPrecondition, "{refusal:?}");
+        assert!(crate::leader_hint::decode_leader_hint(&refusal).is_none());
+        assert_eq!(service.server.core.serving_epoch(), Some(Epoch(3)));
+    }
+
+    #[tokio::test]
+    async fn leader_without_a_confirmation_refuses_like_a_follower_and_stays_leader() {
+        let server = Server::builder()
+            .consensus_driver(Arc::new(NoQuorumDriver {
+                window_extends: true,
+            }))
+            .clock(Arc::new(crate::test_fakes::MockClock::new(1_000)))
+            .build()
+            .unwrap();
+        server
+            .core
+            .begin_serving(1_000, 5_000, Epoch(3), Vec::new(), 1_000)
+            .unwrap();
+        let service = TsoServiceImpl {
+            server: Arc::new(server),
+        };
+
+        let refusals = [
+            service
+                .get_ts(Request::new(GetTsRequest { count: 1 }))
+                .await
+                .expect_err("no timestamp without a quorum"),
+            service
+                .get_current_max_safe(Request::new(GetCurrentMaxSafeRequest {}))
+                .await
+                .expect_err("no safe point without a quorum"),
+            service
+                .get_safe_frontier(Request::new(GetSafeFrontierRequest {}))
+                .await
+                .expect_err("no frontier without a quorum"),
+            service
+                .release_lease(Request::new(ReleaseLeaseRequest { lease_id: 9 }))
+                .await
+                .expect_err("an unknown lease is an answer too"),
+        ];
+        for refusal in &refusals {
+            assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
+        }
+        // Only the lease call needs the trailer to tell this refusal from its other ones.
+        let marked = refusals
+            .each_ref()
+            .map(|refusal| crate::leader_hint::decode_leader_hint(refusal).is_some());
+        assert_eq!(marked, [false, false, false, true]);
+
+        let reporter = &service.server.reporter;
+        assert_eq!(
+            reporter.leadership_confirmation_refusals.snapshot(),
+            refusals.len() as u64
+        );
+        assert_eq!(reporter.get_ts_success.snapshot(), 0);
+        assert_eq!(service.server.core.serving_epoch(), Some(Epoch(3)));
     }
 }

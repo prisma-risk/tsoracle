@@ -1,6 +1,6 @@
 # Consensus Integration
 
-`ConsensusDriver` is tsoracle's single pluggable trait — implement it and you can run tsoracle on top of openraft, raft-rs, etcd, or any other replicated log. This chapter is both the trait reference and a how-to: each of the core methods has its own subsection covering the contract and per-driver implementation recipes (plus the two optional dense-sequence methods that back `GetSeq`), a worked end-to-end sketch, and an explanation of why single-writer is irreducible.
+`ConsensusDriver` is tsoracle's single pluggable trait — implement it and you can run tsoracle on top of openraft, raft-rs, etcd, or any other replicated log. This chapter is both the trait reference and a how-to: each of the core methods has its own subsection covering the contract and per-driver implementation recipes (plus the optional dense-sequence and lease methods), a worked end-to-end sketch, and an explanation of why single-writer is irreducible.
 
 ```mermaid
 sequenceDiagram
@@ -36,11 +36,12 @@ sequenceDiagram
 
 ## The ConsensusDriver trait
 
-The `ConsensusDriver` trait in `tsoracle-consensus` is the single injection point for HA and durable persistence. Three required methods, plus optional dense-sequence and lease methods:
+The `ConsensusDriver` trait in `tsoracle-consensus` is the single injection point for HA and durable persistence. Three required methods, one confirmation method with a default, and optional dense-sequence and lease methods:
 
 - [`leadership_events`](#leadership_events) — emit leader-state transitions
 - [`load_high_water`](#load_high_water) — read the durable high-water, linearized
 - [`persist_high_water`](#persist_high_water) — advance the durable high-water, monotonically, fenced by epoch
+- [`confirm_leadership`](#confirm_leadership) — prove that a quorum still accepts this node as the leader of an epoch. It has a default.
 - [`load_dense_seq` / `advance_dense`](#dense-sequences-optional) — *optional*: back the `GetSeq` RPC. Both default to `DenseUnsupported`; override them to serve gapless sequences.
 - [`load_leases` / `persist_leases`](#leases-optional) — *optional*: back the lease RPCs. Both default to `LeasesUnsupported`; override them to make lease grants durable across failover.
 
@@ -74,12 +75,32 @@ Per-driver recipes:
 - **etcd:** transactional update: read current value, compare-and-swap with `max(current, at_least)`. The lease + revision number gives you epoch fencing.
 - **Single-node:** read current value under a mutex, take max, write the record atomically (write-then-rename + dir fsync), return.
 
+## confirm_leadership
+
+Prove that this node still led `epoch` at some moment after the call started. The server calls it before it lets a timestamp, a lease answer or a safe bound out, and shares one call between all requests that wait. See [The order of answers from two leaders](the-allocator.md#the-order-of-answers-from-two-leaders) for the rule that depends on it.
+
+Two properties are critical:
+
+- **Quorum evidence from after the start of the call.** An earlier acknowledgement or a clock-based leader lease is not enough.
+- **Bound to the epoch.** A node that lost its leadership and won it again must fail the call for the old epoch, with `Fenced` or `NotLeader`.
+
+An error refuses the waiting requests. It does not make the server step down. The server drops the call after about 1.5 s.
+
+The method has a default, so an existing driver compiles without a change: it loads the high-water and then advances to the loaded value under `epoch`, which changes no durable value. The default is as strong as the epoch fence of `persist_high_water`. **A replicated driver that ignores `epoch` in `persist_high_water` must override this method**, because the default cannot see that the node lost the leadership and won it again. The default also costs two consensus round trips, so override it when your consensus library has a cheaper quorum check.
+
+Per-driver recipes:
+
+- **openraft:** call `Raft::get_read_linearizer(ReadPolicy::ReadIndex)` and compare the term of its `noop_log_id()` with the epoch. There is no need to wait for the state machine. `LeaseRead` is not enough.
+- **raft-rs:** issue a `ReadIndex` request, and check when it completes that the node still leads the same term.
+- **etcd:** do a linearizable transaction that compares the revision of your leader key.
+- **Single-node:** return `Ok(())`.
+
 ## Dense sequences (optional)
 
 Two further methods back the `GetSeq` RPC. They are **optional**: both default to `Err(ConsensusError::DenseUnsupported)`, which `tsoracle-server` maps to gRPC `UNIMPLEMENTED`. A driver that only serves timestamps can ignore them; a driver that wants gapless sequences overrides both.
 
 - `async fn load_dense_seq(&self, key: &SeqKey) -> Result<u64, ConsensusError>` — return the durable current value of the per-key counter, linearized (same read contract as `load_high_water`). `0` for a key that has never been advanced.
-- `async fn advance_dense(&self, key: &SeqKey, count: u32, expected_epoch: Epoch) -> Result<u64, ConsensusError>` — atomically advance the counter named `key` by `count`, durably commit the advance, and return the **pre-advance** value (the block's `start`). Fenced by `expected_epoch` exactly like `persist_high_water`.
+- `async fn advance_dense(&self, key: &SeqKey, count: u32, expected_epoch: Epoch) -> Result<u64, ConsensusError>` — atomically advance the counter named `key` by `count`, durably commit the advance, and return the **pre-advance** value (the block's `start`). `expected_epoch` is not always a fence: the openraft driver and the file driver ignore it. A driver whose storage does not refuse the write of a replaced leader by itself must compare it with the current epoch in the same atomic step as the advance.
 
 The contract mirrors `persist_high_water` with one critical difference: it is **non-idempotent by construction**. `persist_high_water` is a monotonic `max`, so replaying it is harmless; `advance_dense` is a `fetch_add`, so replaying it spends a *second* block. A driver must therefore commit each advance exactly once and must **not** auto-retry a submission whose outcome is unknown — the ambiguity is propagated up to the client as `SeqUncertain` rather than resolved by re-submitting. Keep each key's counter independent, never let it regress, and never reuse an ordinal across leader transitions or restarts.
 
@@ -129,6 +150,7 @@ The driver crate factors the openraft integration into two halves: the trait-sur
 
 - `fn metrics(&self) -> WatchReceiverOf<Config, RaftMetrics<Config>>` — hand the driver the metrics watch it reads leadership transitions from. This is the only window the driver needs onto the host's raft, so the trait hands out the watch receiver directly rather than a `&Raft<C, SM>` — a piggyback host can satisfy it without its state machine matching the standalone host's.
 - `async fn current_high_water(&self) -> Result<u64, ConsensusError>` — issue your read barrier, then read the high-water from your state machine. The bundled `StandaloneHost` does this with `Raft::ensure_linearizable(ReadPolicy::ReadIndex)`.
+- `async fn confirm_leadership(&self, term: u64) -> Result<(), ConsensusError>` — *default provided*: prove that a quorum still follows this node in `term`. The default calls `current_high_water` and then waits until your metrics show a heartbeat that a quorum acknowledged after the call started. Override it with `Raft::get_read_linearizer(ReadPolicy::ReadIndex)`, as the bundled `StandaloneHost` does, to skip the wait for the metrics.
 - `async fn submit_advance(&self, at_least: u64) -> Result<u64, ConsensusError>` — submit a "bump to at_least" proposal through *your* raft log and return the new high-water after apply. Bundled hosts wrap `HighWaterCommand::Advance(AdvancePayload { at_least })`; piggyback hosts wrap it in their own `AppData` envelope variant.
 
 Two host shapes ship as worked examples:

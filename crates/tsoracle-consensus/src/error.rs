@@ -29,7 +29,8 @@ use tsoracle_core::Epoch;
 ///
 /// Driver implementations classify their internal failures into one of
 /// `TransientDriver` or `PermanentDriver`. The server uses that classification
-/// directly to pick a gRPC status code:
+/// directly to pick a gRPC status code. The `LeaderHint` trailer names the leader
+/// when the server knows it:
 ///
 /// | Variant              | gRPC code            | Client expectation         |
 /// |----------------------|----------------------|----------------------------|
