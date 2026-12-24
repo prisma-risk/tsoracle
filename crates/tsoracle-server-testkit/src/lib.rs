@@ -39,6 +39,7 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::watch;
@@ -118,6 +119,21 @@ pub fn sim_channel(endpoint: &str) -> Result<Channel, tonic::transport::Error> {
         format!("http://{endpoint}")
     };
     Ok(Endpoint::new(uri)?.connect_with_connector_lazy(connector()))
+}
+
+/// Dial `endpoint` over the turmoil network as the built-in transport of the
+/// client does: the connection is open when this returns, a refused dial is an
+/// error of the dial, and `limit` bounds the dial and each call. A lazy channel
+/// of [`sim_channel`] reports a refused dial as the failure of a call.
+pub async fn sim_connect(
+    endpoint: &str,
+    limit: Duration,
+) -> Result<Channel, tonic::transport::Error> {
+    Endpoint::new(format!("http://{endpoint}"))?
+        .connect_timeout(limit)
+        .timeout(limit)
+        .connect_with_connector(connector())
+        .await
 }
 
 /// Server-side transport glue: wrap an accepted turmoil stream so tonic

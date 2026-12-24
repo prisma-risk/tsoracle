@@ -374,3 +374,129 @@ async fn get_seq_honours_configured_max_seq_count() {
 
     booted.shutdown().await.unwrap();
 }
+
+/// A leader whose sequence advances always end with the error that `fail` makes.
+struct FailingDenseDriver {
+    fail: fn() -> tsoracle_consensus::ConsensusError,
+}
+
+#[async_trait::async_trait]
+impl tsoracle_consensus::ConsensusDriver for FailingDenseDriver {
+    fn leadership_events(
+        &self,
+    ) -> std::pin::Pin<Box<dyn futures::Stream<Item = tsoracle_consensus::LeaderState> + Send>>
+    {
+        DenseUnsupportedDriver.leadership_events()
+    }
+
+    async fn load_high_water(&self) -> Result<u64, tsoracle_consensus::ConsensusError> {
+        Ok(0)
+    }
+
+    async fn persist_high_water(
+        &self,
+        at_least: u64,
+        _epoch: tsoracle_core::Epoch,
+    ) -> Result<u64, tsoracle_consensus::ConsensusError> {
+        Ok(at_least)
+    }
+
+    async fn advance_dense(
+        &self,
+        _key: &tsoracle_core::SeqKey,
+        _count: u32,
+        _epoch: tsoracle_core::Epoch,
+    ) -> Result<u64, tsoracle_consensus::ConsensusError> {
+        Err((self.fail)())
+    }
+
+    async fn advance_dense_batch(
+        &self,
+        _entries: &[(tsoracle_core::SeqKey, u32)],
+        _epoch: tsoracle_core::Epoch,
+    ) -> Result<Vec<u64>, tsoracle_consensus::ConsensusError> {
+        Err((self.fail)())
+    }
+}
+
+/// A client repeats a sequence call after a refusal that has a leader hint. A driver fault can
+/// come after a durable append, so its status must have no hint and a different code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_leadership_refusal_has_a_leader_hint() {
+    use tsoracle_consensus::ConsensusError;
+    use tsoracle_proto::v1::{GetSeqBatchRequest, LEADER_HINT_TRAILER_KEY, SeqRequestEntry};
+
+    fn fault() -> Box<dyn std::error::Error + Send + Sync> {
+        "the outcome of the append is unknown".into()
+    }
+    type Case = (fn() -> ConsensusError, tonic::Code, bool);
+    let cases: [Case; 4] = [
+        (
+            || ConsensusError::NotLeader { observed: None },
+            tonic::Code::FailedPrecondition,
+            true,
+        ),
+        (
+            || ConsensusError::Fenced {
+                expected: tsoracle_core::Epoch(1),
+                current: tsoracle_core::Epoch(2),
+            },
+            tonic::Code::FailedPrecondition,
+            true,
+        ),
+        (
+            || ConsensusError::PermanentDriver(fault()),
+            tonic::Code::Internal,
+            false,
+        ),
+        (
+            || ConsensusError::TransientDriver(fault()),
+            tonic::Code::Unavailable,
+            false,
+        ),
+    ];
+
+    for (fail, code, has_hint) in cases {
+        let server = Server::builder()
+            .consensus_driver(std::sync::Arc::new(FailingDenseDriver { fail }))
+            .window_ahead(Duration::from_secs(1))
+            .failover_advance(Duration::from_millis(500))
+            .build()
+            .unwrap();
+        let mut booted = boot_server(server).await;
+        wait_until_serving(&mut booted.state_rx).await;
+        wait_for_grpc_handshake(booted.addr, Duration::from_secs(5))
+            .await
+            .expect("tonic never accepted gRPC handshake");
+        let mut client = TsoServiceClient::connect(format!("http://{}", booted.addr))
+            .await
+            .unwrap();
+
+        let single = client
+            .get_seq(GetSeqRequest {
+                key: "orders".to_string(),
+                count: 1,
+            })
+            .await
+            .unwrap_err();
+        let batch = client
+            .get_seq_batch(GetSeqBatchRequest {
+                entries: vec![SeqRequestEntry {
+                    key: "orders".to_string(),
+                    count: 1,
+                }],
+            })
+            .await
+            .unwrap_err();
+        for status in [single, batch] {
+            assert_eq!(status.code(), code, "{status:?}");
+            assert_eq!(
+                status.metadata().get_bin(LEADER_HINT_TRAILER_KEY).is_some(),
+                has_hint,
+                "{:?} must have a hint only if the server refused before the append",
+                fail(),
+            );
+        }
+        booted.shutdown().await.unwrap();
+    }
+}

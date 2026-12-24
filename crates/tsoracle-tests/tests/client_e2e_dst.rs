@@ -168,8 +168,8 @@ fn client_follows_leader_hint_on_first_call() {
 #[test]
 fn client_surfaces_error_when_only_endpoint_is_a_hintless_follower() {
     // A follower with no known leader replies FailedPrecondition with an empty
-    // hint. With nothing actionable to follow, the client must surface the RPC
-    // error rather than loop forever.
+    // hint. No leader comes, so the client must surface the RPC error at its
+    // overall deadline rather than loop forever.
     let driver = Arc::new(InMemoryDriver::new());
     let mut sim = sim();
 

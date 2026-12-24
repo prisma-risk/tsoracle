@@ -30,6 +30,8 @@
 //! - Post-activation gapless per-key advance: consecutive calls return
 //!   gapless block starts; `load_dense_seq` reflects the committed counter.
 //! - Independent keys start at 0.
+//! - A leader change: an entry that the old leader appended and lost has an
+//!   uncertain outcome, and only a refusal before the append is `NotLeader`.
 //! - Three-node: after leader activation, a follower converges on
 //!   `load_dense_seq`.
 //!
@@ -48,11 +50,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
+use openraft::async_runtime::watch::WatchReceiver;
 use tokio::time::timeout;
 use tsoracle_consensus::{ConsensusDriver, ConsensusError, LeaderState};
 use tsoracle_core::{Epoch, SeqKey};
 use tsoracle_driver_openraft::{
-    CapabilitySource, NodeCapabilities, OpenraftHighWaterHost, OpenraftPeer, StandaloneHost,
+    CapabilitySource, HighWaterStateMachine, NodeCapabilities, OpenraftHighWaterHost, OpenraftPeer,
+    StandaloneHost, TypeConfig,
 };
 use tsoracle_openraft_toolkit::DENSE_WRITE_VERSION;
 
@@ -321,6 +325,120 @@ async fn three_node_follower_converges_on_dense_seq() {
         .await
         .expect("load_dense_seq on leader");
     assert_eq!(seq, 7, "leader load_dense_seq = 7 after advance by 7");
+}
+
+// ---------------------------------------------------------------------------
+// Tests: a leader change tells a refusal before the append from a lost entry
+// ---------------------------------------------------------------------------
+
+/// A client repeats a sequence call after `NotLeader`. So `NotLeader` must mean that this node
+/// appended nothing. An entry that this node appended and then lost to another leader can still
+/// have committed, and it must have the uncertain outcome.
+#[tokio::test(start_paused = true)]
+async fn only_a_refusal_before_the_append_is_not_leader() {
+    use tsoracle_openraft_toolkit::BATCH_WRITE_VERSION;
+
+    let cluster = build_three_node().await;
+    let partitions = cluster.partitions.as_ref().expect("three nodes").clone();
+    let old_idx = find_leader_idx(&cluster).await;
+    let old = &cluster.nodes[old_idx];
+    common::wait_until_writable(&old.raft).await;
+
+    let host = StandaloneHost::new(old.raft.clone(), old.sm.clone());
+    for (target, active) in [
+        (
+            DENSE_WRITE_VERSION,
+            tsoracle_openraft_toolkit::BASELINE_WRITE_VERSION,
+        ),
+        (BATCH_WRITE_VERSION, DENSE_WRITE_VERSION),
+    ] {
+        host.initiate_format_activation(target, &AllCapableSource::uniform(active, &[1, 2, 3]))
+            .await
+            .expect("activation");
+    }
+
+    let single = SeqKey::try_new("single").unwrap();
+    let batch = SeqKey::try_new("batch").unwrap();
+    common::wait_until_writable(&old.raft).await;
+    let last_before = last_log_index(&old.raft);
+    partitions.isolate(old.id);
+
+    // The leader lease is still valid, so the old leader appends both entries and waits for a
+    // quorum that it cannot reach.
+    let driver = cluster.drivers[old_idx].clone();
+    let key = single.clone();
+    let lost_single = tokio::spawn(async move { driver.advance_dense(&key, 5, Epoch::ZERO).await });
+    let driver = cluster.drivers[old_idx].clone();
+    let entries = [(batch.clone(), 7)];
+    let lost_batch =
+        tokio::spawn(async move { driver.advance_dense_batch(&entries, Epoch::ZERO).await });
+    eventually_eq(last_before + 2, Duration::from_millis(100), || {
+        let raft = old.raft.clone();
+        async move { last_log_index(&raft) }
+    })
+    .await;
+
+    let new_idx = timeout(Duration::from_secs(10), async {
+        loop {
+            for (idx, node) in cluster.nodes.iter().enumerate() {
+                if idx != old_idx && node.raft.current_leader().await == Some(node.id) {
+                    return idx;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the majority elects a leader");
+    common::wait_until_writable(&cluster.nodes[new_idx].raft).await;
+    partitions.heal(old.id);
+
+    let lost = timeout(Duration::from_secs(10), async {
+        [
+            lost_single.await.unwrap().map(|start| vec![start]),
+            lost_batch.await.unwrap(),
+        ]
+    })
+    .await
+    .expect("each lost entry gets an answer after the old leader rejoins");
+    for outcome in lost {
+        assert!(
+            matches!(outcome, Err(ConsensusError::PermanentDriver(_))),
+            "an appended entry that is lost must be uncertain and not NotLeader: {outcome:?}",
+        );
+    }
+
+    // The old leader follows now. It refuses each call before the append.
+    let refused = [
+        cluster.drivers[old_idx]
+            .advance_dense(&single, 5, Epoch::ZERO)
+            .await
+            .map(|start| vec![start]),
+        cluster.drivers[old_idx]
+            .advance_dense_batch(&[(batch.clone(), 7)], Epoch::ZERO)
+            .await,
+    ];
+    for outcome in refused {
+        assert!(
+            matches!(outcome, Err(ConsensusError::NotLeader { .. })),
+            "a follower must refuse with NotLeader: {outcome:?}",
+        );
+    }
+    for key in [&single, &batch] {
+        assert_eq!(
+            cluster.drivers[new_idx].load_dense_seq(key).await.unwrap(),
+            0,
+            "no refused call may spend a value of {}",
+            key.as_str(),
+        );
+    }
+}
+
+fn last_log_index(raft: &openraft::Raft<TypeConfig, HighWaterStateMachine>) -> u64 {
+    raft.metrics()
+        .borrow_watched()
+        .last_log_index
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------

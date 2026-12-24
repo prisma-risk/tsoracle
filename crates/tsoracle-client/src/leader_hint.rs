@@ -29,8 +29,51 @@
 
 use tsoracle_core::Epoch;
 
-use crate::attempt::{AttemptOutcome, HintUnusableReason};
 use crate::channel_pool::{ChannelPool, LeaderHintLookup, decode_leader_hint};
+
+/// What a peer that does not lead says about the leader.
+#[cfg_attr(test, derive(Debug))]
+pub(crate) enum NotLeader {
+    LeaderHint {
+        endpoint: String,
+        /// `None` only when the server omitted the leader epoch from the
+        /// `LeaderHint` payload (a driver with no epoch, or an older openraft
+        /// server). Once populated, the cache uses it as the upper bound
+        /// future hints must meet to be honored.
+        #[cfg_attr(not(any(test, feature = "tracing")), allow(dead_code))]
+        epoch: Option<u128>,
+    },
+    /// The peer knows no leader: its answer has **no** leader-hint trailer, or
+    /// a hint that names no endpoint. Distinct from `HintUnusable` (which
+    /// carries an actionable-but-unfollowable hint) so the retry loop can ride
+    /// out an in-progress election. Carries the originating status.
+    NoLeaderYet(tonic::Status),
+    /// A NOT_LEADER carrying a hint the client could not follow. `reason`
+    /// distinguishes transient cluster flux the loop rides out (`StaleEpoch`)
+    /// from a deterministic rejection it must keep failing fast on
+    /// (`Rejected`). Carries the originating `FAILED_PRECONDITION` so a
+    /// worklist that empties after only unusable hints surfaces the real
+    /// NOT_LEADER rather than the misleading `NoReachableEndpoints` fallback.
+    HintUnusable {
+        status: tonic::Status,
+        reason: HintUnusableReason,
+    },
+}
+
+/// Why a decoded leader hint could not be followed — selects the retry loop's
+/// reaction (ride out the election vs. fail fast).
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+pub(crate) enum HintUnusableReason {
+    /// A well-formed hint that could not outrank the cached leader (a strictly
+    /// lower epoch, or an epoch-less hint to an off-list endpoint while the
+    /// cached leader serves). Transient cluster flux — an election signal the
+    /// loop rides out (issue #340).
+    StaleEpoch,
+    /// A NOT_LEADER the client could not act on for a deterministic reason: a
+    /// malformed trailer, or a plaintext hint dropped under `tls_config`. Not
+    /// an election — the loop must keep failing fast.
+    Rejected,
+}
 
 /// Decide what the retry loop should do with a `FAILED_PRECONDITION` reply.
 ///
@@ -43,7 +86,7 @@ pub(crate) fn classify_not_leader_hint(
     pool: &ChannelPool,
     #[cfg_attr(not(feature = "tracing"), allow(unused_variables))] endpoint: &str,
     status: tonic::Status,
-) -> AttemptOutcome {
+) -> NotLeader {
     let (hinted_endpoint, hint_epoch) = match decode_leader_hint(&status) {
         LeaderHintLookup::Decoded(hint) => {
             // `leader_epoch` is present in full or absent — the nested
@@ -52,7 +95,19 @@ pub(crate) fn classify_not_leader_hint(
             let epoch = hint
                 .leader_epoch
                 .map(|epoch| Epoch::from_wire(epoch.hi, epoch.lo).0);
-            (hint.leader_endpoint, epoch)
+            let Some(hinted_endpoint) = hint.leader_endpoint else {
+                // The peer reports that it does not lead and names no leader. This is the same
+                // answer as no trailer. An epoch alone says that a term began, not who leads it,
+                // so it neither moves the cache nor stops the wait.
+                #[cfg(feature = "tracing")]
+                tracing::debug!(
+                    endpoint = %endpoint,
+                    hint_epoch = ?epoch,
+                    "tsoracle-client: leader hint names no endpoint; no leader yet",
+                );
+                return NotLeader::NoLeaderYet(status);
+            };
+            (Some(hinted_endpoint), epoch)
         }
         LeaderHintLookup::Absent => {
             // No leader-hint trailer: the peer is up but no leader is known
@@ -66,7 +121,7 @@ pub(crate) fn classify_not_leader_hint(
                 "tsoracle-client: FAILED_PRECONDITION without leader-hint trailer; \
                  contacted peer cannot redirect us (no leader yet)",
             );
-            return AttemptOutcome::NoLeaderYet(status);
+            return NotLeader::NoLeaderYet(status);
         }
         LeaderHintLookup::Malformed => {
             #[cfg(feature = "metrics")]
@@ -89,7 +144,7 @@ pub(crate) fn classify_not_leader_hint(
             // dispatch loop) is what prevents a concurrent higher-epoch
             // promotion from being clobbered by this lower-or-equal hint.
             if pool.compare_and_set_leader(hinted.clone(), hint_epoch) {
-                AttemptOutcome::LeaderHint {
+                NotLeader::LeaderHint {
                     endpoint: hinted,
                     epoch: hint_epoch,
                 }
@@ -103,13 +158,15 @@ pub(crate) fn classify_not_leader_hint(
                      the cached leader — either a stale epoch behind the cached \
                      one, or an epoch-less hint to an off-list endpoint",
                 );
-                AttemptOutcome::HintUnusable {
+                #[cfg(feature = "metrics")]
+                metrics::counter!("tsoracle.client.leader_hint.stale.total").increment(1);
+                NotLeader::HintUnusable {
                     status,
                     reason: HintUnusableReason::StaleEpoch,
                 }
             }
         }
-        None => AttemptOutcome::HintUnusable {
+        None => NotLeader::HintUnusable {
             status,
             reason: HintUnusableReason::Rejected,
         },
@@ -186,7 +243,7 @@ mod tests {
         let pool = ChannelPool::new(vec!["peer:1".into()], None, false, RetryPolicy::default());
         let status = tonic::Status::failed_precondition("electing, no leader yet");
         match classify_not_leader_hint(&pool, "peer:1", status) {
-            AttemptOutcome::NoLeaderYet(s) => {
+            NotLeader::NoLeaderYet(s) => {
                 assert_eq!(s.code(), tonic::Code::FailedPrecondition);
             }
             other => panic!("absent hint must be NoLeaderYet, got {other:?}"),
@@ -202,8 +259,81 @@ mod tests {
         let pool = ChannelPool::new(vec!["a:1".into()], None, false, RetryPolicy::default());
         let status = tonic::Status::failed_precondition("not leader");
         match classify_not_leader_hint(&pool, "a:1", status) {
-            AttemptOutcome::NoLeaderYet(_) => {}
+            NotLeader::NoLeaderYet(_) => {}
             other => panic!("expected NoLeaderYet, got {other:?}"),
+        }
+    }
+
+    /// A decoded hint that names no endpoint is the answer of a peer that knows
+    /// no leader: the election signature, as an absent trailer. An epoch without
+    /// a leader does not change that, and neither one touches the cache.
+    #[test]
+    fn classify_hint_without_endpoint_returns_no_leader_yet() {
+        for leader_epoch in [None, Some(tsoracle_proto::v1::EpochWire { hi: 0, lo: 7 })] {
+            let pool = ChannelPool::new(vec!["a:1".into()], None, false, RetryPolicy::default());
+            pool.record_success("a:1", 5);
+            let status = make_status_with_hint(tsoracle_proto::v1::LeaderHint {
+                leader_endpoint: None,
+                leader_epoch,
+            });
+            match classify_not_leader_hint(&pool, "a:1", status) {
+                NotLeader::NoLeaderYet(status) => {
+                    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+                }
+                other => panic!("expected NoLeaderYet for {leader_epoch:?}, got {other:?}"),
+            }
+            assert_eq!(pool.cached_leader().as_deref(), Some("a:1"));
+        }
+    }
+
+    /// The hint that a real server sends while it knows no leader: the trailer is present and
+    /// names no endpoint. With or without an epoch it is the same answer as no trailer. Its epoch
+    /// must not move the cached epoch, because it does not say who leads that term.
+    #[test]
+    fn hint_without_an_endpoint_is_no_leader_yet_and_keeps_the_cache() {
+        const CACHED: u128 = 5;
+        for tls_required in [false, true] {
+            for hint_epoch in [None, Some(CACHED as u64 - 1), Some(CACHED as u64 + 2)] {
+                let pool = ChannelPool::new(
+                    vec!["a:1".into(), "b:1".into()],
+                    None,
+                    tls_required,
+                    RetryPolicy::default(),
+                );
+                pool.record_success("a:1", CACHED);
+                let status = make_status_with_hint(tsoracle_proto::v1::LeaderHint {
+                    leader_endpoint: None,
+                    leader_epoch: hint_epoch.map(|lo| tsoracle_proto::v1::EpochWire { hi: 0, lo }),
+                });
+                match classify_not_leader_hint(&pool, "b:1", status) {
+                    NotLeader::NoLeaderYet(status) => {
+                        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+                        assert_eq!(status.message(), "not leader");
+                    }
+                    other => panic!(
+                        "a hint without an endpoint must be NoLeaderYet \
+                         (epoch {hint_epoch:?}, tls {tls_required}), got {other:?}"
+                    ),
+                }
+                assert_eq!(pool.cached_leader().as_deref(), Some("a:1"));
+
+                // Epoch 6 is behind the epoch 7 of the hint above, and it is ahead of the cache.
+                let named = make_status_with_hint(tsoracle_proto::v1::LeaderHint {
+                    leader_endpoint: Some("b:1".into()),
+                    leader_epoch: Some(tsoracle_proto::v1::EpochWire {
+                        hi: 0,
+                        lo: CACHED as u64 + 1,
+                    }),
+                });
+                assert!(
+                    matches!(
+                        classify_not_leader_hint(&pool, "a:1", named),
+                        NotLeader::LeaderHint { .. }
+                    ),
+                    "an epoch without a leader must not block a later named leader \
+                     (epoch {hint_epoch:?}, tls {tls_required})",
+                );
+            }
         }
     }
 
@@ -224,7 +354,7 @@ mod tests {
             BinaryMetadataValue::from_bytes(&[0xff, 0xff, 0xff, 0xff]),
         );
         match classify_not_leader_hint(&pool, "a:1", status) {
-            AttemptOutcome::HintUnusable {
+            NotLeader::HintUnusable {
                 reason: HintUnusableReason::Rejected,
                 ..
             } => {}
@@ -249,7 +379,7 @@ mod tests {
             leader_epoch: Some(tsoracle_proto::v1::EpochWire { hi: 0, lo: 7 }),
         });
         match classify_not_leader_hint(&pool, "a:1", status) {
-            AttemptOutcome::LeaderHint { endpoint, epoch } => {
+            NotLeader::LeaderHint { endpoint, epoch } => {
                 assert_eq!(endpoint, "b:1");
                 assert_eq!(epoch, Some(7));
             }
@@ -323,7 +453,7 @@ mod tests {
             leader_epoch: Some(tsoracle_proto::v1::EpochWire { hi: 0, lo: 5 }),
         });
         match classify_not_leader_hint(&pool, "a:1", status) {
-            AttemptOutcome::HintUnusable {
+            NotLeader::HintUnusable {
                 status,
                 reason: HintUnusableReason::StaleEpoch,
             } => {
@@ -352,7 +482,7 @@ mod tests {
             leader_epoch: None,
         });
         match classify_not_leader_hint(&pool, "a:1", status) {
-            AttemptOutcome::LeaderHint { endpoint, epoch } => {
+            NotLeader::LeaderHint { endpoint, epoch } => {
                 assert_eq!(endpoint, "b:1");
                 assert_eq!(epoch, None);
             }
@@ -374,7 +504,7 @@ mod tests {
             leader_epoch: Some(tsoracle_proto::v1::EpochWire { hi: 0, lo: 7 }),
         });
         match classify_not_leader_hint(&pool, "a:1", status) {
-            AttemptOutcome::HintUnusable {
+            NotLeader::HintUnusable {
                 reason: HintUnusableReason::Rejected,
                 ..
             } => {}
