@@ -1021,10 +1021,12 @@ async fn a_snapshot_on_a_dead_connection_ends_by_the_keepalive() {
 }
 
 /// A receiver that reads slowly but answers the keepalive gets the time it needs. The snapshot is
-/// larger than the flow control window, so it is in the middle of the transfer for 30 s.
+/// larger than the flow control window, so it is in the middle of the transfer for 60 s.
 #[tokio::test]
 async fn the_keepalive_does_not_end_a_slow_snapshot() {
     const BYTES: usize = 3 * SNAPSHOT_CHUNK_SIZE + 1;
+    // Two times the time after which the keepalive ends a dead connection.
+    let slow = 2 * (PEER_KEEPALIVE_INTERVAL + PEER_KEEPALIVE_TIMEOUT);
     let (peer, addr) = Peer::serve(None).await;
     peer.answers.send_replace(false);
     let relay = Relay::to(addr).await;
@@ -1033,7 +1035,7 @@ async fn the_keepalive_does_not_end_a_slow_snapshot() {
 
     let from = Instant::now();
     let may_advance = || {
-        let slow_enough = from.elapsed() >= Duration::from_secs(30);
+        let slow_enough = from.elapsed() >= slow;
         if slow_enough {
             peer.answers.send_replace(true);
         }
@@ -1042,7 +1044,7 @@ async fn the_keepalive_does_not_end_a_slow_snapshot() {
     let call = snapshot(&mut net, BYTES, never());
     let (result, took) = run_clock(call, 5 * STEP, may_advance).await;
     assert_eq!(result.unwrap().vote, leader_vote());
-    assert!(took >= Duration::from_secs(30));
+    assert!(took >= slow);
     assert_eq!(peer.snapshot_bytes.load(Ordering::SeqCst), BYTES);
     assert_eq!(relay.greeted(), 1);
 }
@@ -1186,4 +1188,168 @@ async fn a_node_that_shuts_down_during_a_dial_leaves_no_task() {
     timeout(REAL_LIMIT, node.shutdown()).await.unwrap();
     wait_until("the end of each dial", || pit.closed() >= pit.greeted()).await;
     wait_until("the end of each task", || alive_tasks() == before).await;
+}
+
+// ---------------------------------------------------------------------------
+// A late failure on an old connection, and a slow link.
+// ---------------------------------------------------------------------------
+
+/// An old call that fails after a new connection is in the pool must not remove the new one.
+#[tokio::test]
+async fn a_late_failure_of_an_old_call_keeps_the_new_connection() {
+    let (_peer, addr) = Peer::serve(None).await;
+    let relay = Relay::to(addr).await;
+    let mut factory = factory(None);
+    let mut net = network(&mut factory, 2, relay.addr).await;
+    let old = network(&mut factory, 2, relay.addr).await;
+    let _clock = stop_clock();
+    without_time(heartbeat(&mut net, HEARTBEAT)).await.unwrap();
+
+    let (fail, failed) = tokio::sync::oneshot::channel::<()>();
+    let mut old_call = pin!(old.unary(Duration::from_secs(20), |_client| async {
+        let _ = failed.await;
+        Err(tonic::Status::unavailable("the old connection broke"))
+    }));
+    tokio::select! {
+        biased;
+        result = &mut old_call => panic!("too early: {result:?}"),
+        () = real_pause() => {}
+    }
+    relay.silence();
+    let (result, _) = run_clock(heartbeat(&mut net, HEARTBEAT), STEP, || true).await;
+    assert_unreachable(result);
+    without_time(heartbeat(&mut net, HEARTBEAT)).await.unwrap();
+    assert_eq!(relay.greeted(), 2);
+
+    fail.send(()).unwrap();
+    without_time(old_call).await.unwrap_err();
+    without_time(heartbeat(&mut net, HEARTBEAT)).await.unwrap();
+    assert_eq!(relay.greeted(), 2, "the new connection was removed");
+}
+
+/// The same with real calls only: the keepalive ends the snapshot 30 s after the heartbeats have a
+/// new connection.
+#[tokio::test]
+async fn a_snapshot_on_the_old_connection_keeps_the_new_connection() {
+    let (peer, addr) = Peer::serve(None).await;
+    let relay = Relay::to(addr).await;
+    let mut factory = factory(None);
+    let mut net = network(&mut factory, 2, relay.addr).await;
+    let mut sender = network(&mut factory, 2, relay.addr).await;
+    let _clock = stop_clock();
+    peer.answers.send_replace(false);
+    let mut call = pin!(snapshot(&mut sender, 100, never()));
+    tokio::select! {
+        result = &mut call => panic!("too early: {result:?}"),
+        () = wait_until("the snapshot", || peer.calls() == 1) => {}
+    }
+    relay.silence();
+    peer.answers.send_replace(true);
+    let beats = async {
+        assert_unreachable(heartbeat(&mut net, HEARTBEAT).await);
+        heartbeat(&mut net, Duration::from_secs(5)).await.unwrap();
+    };
+    let both = async {
+        tokio::select! {
+            result = &mut call => panic!("too early: {result:?}"),
+            () = beats => {}
+        }
+    };
+    run_clock(both, STEP, || relay.greeted() == 1).await;
+    assert_eq!(relay.greeted(), 2);
+    let (result, took) = run_clock(&mut call, STEP, || true).await;
+    println!("the snapshot ended after {took:?}: {result:?}");
+    without_time(heartbeat(&mut net, HEARTBEAT)).await.unwrap();
+    assert_eq!(relay.greeted(), 2, "the new connection was removed");
+}
+
+/// The same for a new dial that is not complete: it starts from zero, so a link with a slow
+/// handshake loses the time that the dial already used.
+#[tokio::test]
+async fn a_late_failure_of_an_old_call_keeps_the_new_dial() {
+    let tls = tls();
+    let (_peer, addr) = Peer::serve(Some(tls.server)).await;
+    let relay = Relay::to(addr).await;
+    let mut factory = factory(Some(tls.client));
+    let mut net = network(&mut factory, 2, relay.addr).await;
+    let old = network(&mut factory, 2, relay.addr).await;
+    let _clock = stop_clock();
+    without_time(heartbeat(&mut net, HEARTBEAT)).await.unwrap();
+    let (fail, failed) = tokio::sync::oneshot::channel::<()>();
+    let mut old_call = pin!(old.unary(Duration::from_secs(20), |_client| async {
+        let _ = failed.await;
+        Err(tonic::Status::unavailable("the old connection broke"))
+    }));
+    tokio::select! {
+        biased;
+        result = &mut old_call => panic!("too early: {result:?}"),
+        () = real_pause() => {}
+    }
+    relay.silence();
+    relay.hold();
+    let (result, _) = run_clock(heartbeat(&mut net, HEARTBEAT), STEP, || true).await;
+    assert_unreachable(result);
+    let call = heartbeat(&mut net, HEARTBEAT);
+    let (result, _) = run_clock(call, STEP, || relay.greeted() == 2).await;
+    assert_unreachable(result);
+
+    fail.send(()).unwrap();
+    without_time(old_call).await.unwrap_err();
+    relay.open();
+    without_time(heartbeat(&mut net, HEARTBEAT)).await.unwrap();
+    assert_eq!(relay.greeted(), 2, "the dial in progress was removed");
+}
+
+/// A link that is slow but alive: how fast must it be, so that the keepalive does not end a
+/// snapshot of `BYTES`? The ping waits behind the data that is already on its way.
+#[tokio::test]
+async fn a_slow_link_can_carry_a_snapshot() {
+    const BYTES: usize = 2_700_000;
+    let mut cut = Vec::new();
+    for kib_per_second in [50, 100, 150, 200, 250, 300, 400, 800] {
+        let rate = kib_per_second * 1024;
+        let (peer, addr) = Peer::serve(None).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let via = listener.local_addr().unwrap();
+        let permits = Arc::new(tokio::sync::Semaphore::new(0));
+        let allowed = permits.clone();
+        tokio::spawn(async move {
+            let (client, _) = listener.accept().await.unwrap();
+            let peer = TcpStream::connect(addr).await.unwrap();
+            let (mut from_client, mut to_client) = client.into_split();
+            let (mut from_peer, mut to_peer) = peer.into_split();
+            let up = async {
+                let mut buffer = vec![0; 4096];
+                while let Ok(count) = from_client.read(&mut buffer).await {
+                    if count == 0 {
+                        return;
+                    }
+                    allowed.acquire_many(count as u32).await.unwrap().forget();
+                    to_peer.write_all(&buffer[..count]).await.unwrap();
+                }
+            };
+            tokio::select! {
+                () = up => {}
+                () = relay_bytes(&mut from_peer, &mut to_client, |_| {}) => {}
+            }
+        });
+        let mut net = lone_network(None, via).await;
+        let clock = stop_clock();
+        let may_advance = || {
+            if permits.available_permits() < rate / 4 {
+                permits.add_permits(rate / 20);
+            }
+            true
+        };
+        let call = snapshot(&mut net, BYTES, never());
+        let (result, took) = run_clock(call, STEP, may_advance).await;
+        let received = peer.snapshot_bytes.load(Ordering::SeqCst);
+        println!("PROBE {kib_per_second} KiB/s: {took:?}, received {received}: {result:?}");
+        if result.is_err() {
+            cut.push(kib_per_second);
+        }
+        drop(clock);
+        tokio::time::resume();
+    }
+    assert!(cut.is_empty(), "cut at these rates in KiB/s: {cut:?}");
 }

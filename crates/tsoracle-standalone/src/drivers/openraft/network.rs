@@ -166,12 +166,20 @@ const PEER_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// HTTP/2 keepalive of a peer channel. It pings only while a call is open. A
 /// peer that goes away without a FIN or an RST thus fails a snapshot after the
-/// interval plus the timeout, and not at [`SNAPSHOT_SEND_TIMEOUT`].
+/// interval plus the timeout, and not at [`SNAPSHOT_SEND_TIMEOUT`]. A unary call
+/// does not depend on it, because it ends at its own deadline.
 const PEER_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
-const PEER_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Time that the peer has to answer a keepalive ping. A ping waits behind the
+/// data that is already on its way, and the flow control window of the receiver
+/// permits up to 1 MiB of that. The largest state is about 2.7 MB, so
+/// [`SNAPSHOT_STREAM_TIMEOUT`] permits a link of only 45 KB/s, and 1 MiB then
+/// needs about 23 s. With a shorter timeout, each snapshot on such a link would
+/// fail although the peer is alive.
+const PEER_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(25);
 
 // ---------------------------------------------------------------------------
-// Pool type + eviction helper.
+// Pool type + eviction.
 // ---------------------------------------------------------------------------
 
 type PeerClient = RaftPeerServiceClient<Channel>;
@@ -187,17 +195,41 @@ type PeerDial = Shared<BoxFuture<'static, Result<PeerClient, Unreachable<TypeCon
 
 type Pool = Arc<Mutex<HashMap<(NodeId, String), PeerDial>>>;
 
+/// The pool entry that a call uses. A failed call removes its entry through this
+/// value and not by the name of the peer: when an old call fails late, the pool
+/// can already have a new dial or connection for the same peer.
+struct PooledDial {
+    pool: Pool,
+    key: (NodeId, String),
+    /// Never polled itself, only its clones. A handle that was polled to its
+    /// end no longer knows its dial, and `ptr_eq` is then false.
+    dial: PeerDial,
+}
+
+impl PooledDial {
+    /// The client, if the dial is complete and did not fail.
+    fn client(&self) -> Option<PeerClient> {
+        self.dial.peek()?.as_ref().ok().cloned()
+    }
+
+    /// Remove this dial from the pool, so that the next call dials again. A
+    /// different dial of the same peer stays.
+    async fn evict(&self) {
+        let mut pool = self.pool.lock().await;
+        if pool
+            .get(&self.key)
+            .is_some_and(|dial| dial.ptr_eq(&self.dial))
+        {
+            pool.remove(&self.key);
+        }
+    }
+}
+
 /// A cheap, thread-safe reader of the node's current active write version.
 /// Read at each RPC (not cached) so a future activation flip takes effect on the
 /// next message without rebuilding the transport. Backed by the driver's
 /// `active_write_version()` accessor at the construction site (see `mod.rs`).
 pub type WriteVersionSource = Arc<dyn Fn() -> u8 + Send + Sync>;
-
-// Generic over the value type so the keying/eviction logic is unit-testable
-// without constructing a live RaftPeerServiceClient.
-async fn evict<V>(pool: &Arc<Mutex<HashMap<(NodeId, String), V>>>, target: NodeId, addr: &str) {
-    pool.lock().await.remove(&(target, addr.to_string()));
-}
 
 fn timed_out(action: &str, limit: Duration) -> Unreachable<TypeConfig> {
     Unreachable::new(&std::io::Error::new(
@@ -216,18 +248,16 @@ fn timed_out(action: &str, limit: Duration) -> Unreachable<TypeConfig> {
 /// wedged until TCP keepalive eventually tripped (~2h by default), and stopped
 /// the heartbeats and the replication to that follower.
 ///
-/// A failed call evicts the pooled client for `(target, addr)`, so the next
+/// A failed call evicts `entry`, the connection that it used, so the next
 /// attempt reconnects fresh. A deadline elapse does so only with
 /// `full_deadline`: a call that first waited for the dial had the connection
 /// for a part of its deadline, and that does not prove a dead connection. The
 /// elapse is surfaced as `Unreachable` (openraft backs off before retrying)
 /// rather than `Network` (retry at once), which is the right posture for a peer
-/// that did not answer. Generic over the pool value and response types so it is
-/// unit-testable without a live `RaftPeerServiceClient`, mirroring [`evict`].
-async fn unary_call<ClientHandle, Body>(
-    pool: &Arc<Mutex<HashMap<(NodeId, String), ClientHandle>>>,
-    target: NodeId,
-    addr: &str,
+/// that did not answer. Generic over the response type so it is unit-testable
+/// without a live `RaftPeerServiceClient`.
+async fn unary_call<Body>(
+    entry: &PooledDial,
     deadline: Duration,
     full_deadline: bool,
     call: impl Future<Output = Result<tonic::Response<Body>, tonic::Status>>,
@@ -235,12 +265,12 @@ async fn unary_call<ClientHandle, Body>(
     match timeout(deadline, call).await {
         Ok(Ok(resp)) => Ok(resp.into_inner()),
         Ok(Err(status)) => {
-            evict(pool, target, addr).await;
+            entry.evict().await;
             Err(RPCError::Network(NetworkError::new(&status)))
         }
         Err(_elapsed) => {
             if full_deadline {
-                evict(pool, target, addr).await;
+                entry.evict().await;
             }
             Err(RPCError::Unreachable(timed_out("peer RPC", deadline)))
         }
@@ -382,40 +412,48 @@ impl PeerNetwork {
         (self.target, self.addr.clone())
     }
 
-    /// Return the pooled client of a complete dial, if there is one.
-    async fn connected(&self) -> Option<PeerClient> {
-        let pool = self.pool.lock().await;
-        pool.get(&self.pool_key())?.peek()?.as_ref().ok().cloned()
+    fn pooled(&self, dial: PeerDial) -> PooledDial {
+        PooledDial {
+            pool: self.pool.clone(),
+            key: self.pool_key(),
+            dial,
+        }
     }
 
-    /// Return a cached (or freshly connected) tonic client to the target.
+    /// Return the pooled client of a complete dial, if there is one.
+    async fn connected(&self) -> Option<(PooledDial, PeerClient)> {
+        let dial = self.pool.lock().await.get(&self.pool_key())?.clone();
+        let entry = self.pooled(dial);
+        let client = entry.client()?;
+        Some((entry, client))
+    }
+
+    /// Return a cached (or freshly connected) tonic client to the target, with
+    /// its pool entry.
     ///
     /// The caller sets the time that it can wait. Concurrent calls share one
     /// dial, and the pool lock is not held while it runs. If a dial that a
     /// different call started fails, this call dials again, because the failed
     /// dial can have resolved the name before the peer got its present address.
-    async fn client(&self) -> Result<PeerClient, RPCError<TypeConfig>> {
-        let key = self.pool_key();
+    async fn client(&self) -> Result<(PooledDial, PeerClient), RPCError<TypeConfig>> {
         loop {
             let (current, joined) = {
                 let mut pool = self.pool.lock().await;
-                match pool.get(&key) {
+                match pool.get(&self.pool_key()) {
                     Some(current) => (current.clone(), true),
                     None => {
                         let new = dial(self.addr.clone(), self.tls.clone()).boxed().shared();
-                        pool.insert(key.clone(), new.clone());
+                        pool.insert(self.pool_key(), new.clone());
                         (new, false)
                     }
                 }
             };
-            let error = match current.clone().await {
-                Ok(client) => return Ok(client),
+            let entry = self.pooled(current);
+            let error = match entry.dial.clone().await {
+                Ok(client) => return Ok((entry, client)),
                 Err(error) => error,
             };
-            let mut pool = self.pool.lock().await;
-            if pool.get(&key).is_some_and(|dial| dial.ptr_eq(&current)) {
-                pool.remove(&key);
-            }
+            entry.evict().await;
             if !joined {
                 return Err(RPCError::Unreachable(error));
             }
@@ -432,27 +470,20 @@ impl PeerNetwork {
         Rpc: Future<Output = Result<tonic::Response<RaftMessage>, tonic::Status>>,
     {
         let ends_at = Instant::now() + deadline;
-        let (client, remaining, full_deadline) = match self.connected().await {
-            Some(client) => (client, deadline, true),
+        let (entry, client, remaining, full_deadline) = match self.connected().await {
+            Some((entry, client)) => (entry, client, deadline, true),
             None => {
-                let client = timeout_at(ends_at, self.client())
-                    .await
-                    .map_err(|_elapsed| {
-                        RPCError::Unreachable(timed_out("peer dial", deadline))
-                    })??;
+                let (entry, client) =
+                    timeout_at(ends_at, self.client())
+                        .await
+                        .map_err(|_elapsed| {
+                            RPCError::Unreachable(timed_out("peer dial", deadline))
+                        })??;
                 let remaining = ends_at.saturating_duration_since(Instant::now());
-                (client, remaining, false)
+                (entry, client, remaining, false)
             }
         };
-        unary_call(
-            &self.pool,
-            self.target,
-            &self.addr,
-            remaining,
-            full_deadline,
-            rpc(client),
-        )
-        .await
+        unary_call(&entry, remaining, full_deadline, rpc(client)).await
     }
 
     /// Query the target peer for its format-migration capabilities. Not part
@@ -608,19 +639,19 @@ impl RaftNetworkV2<TypeConfig> for PeerNetwork {
         let outbound = futures::stream::iter(std::iter::once(header_chunk).chain(data_chunks));
 
         let send = async {
-            let mut client = timeout(PEER_DIAL_TIMEOUT, self.client())
+            let (entry, mut client) = timeout(PEER_DIAL_TIMEOUT, self.client())
                 .await
                 .map_err(|_elapsed| timed_out("peer dial", PEER_DIAL_TIMEOUT))??;
             match timeout(SNAPSHOT_SEND_TIMEOUT, client.snapshot(outbound)).await {
                 Ok(Ok(reply)) => Ok(reply.into_inner()),
                 Ok(Err(status)) => {
-                    evict(&self.pool, self.target, &self.addr).await;
+                    entry.evict().await;
                     Err(StreamingError::<TypeConfig>::Network(NetworkError::new(
                         &status,
                     )))
                 }
                 Err(_elapsed) => {
-                    evict(&self.pool, self.target, &self.addr).await;
+                    entry.evict().await;
                     Err(timed_out("snapshot send", SNAPSHOT_SEND_TIMEOUT).into())
                 }
             }
@@ -1055,7 +1086,7 @@ mod tls_tests {
     async fn probe(net: PeerNetwork) -> tonic::Code {
         match net.client().await {
             Err(_) => tonic::Code::Unavailable,
-            Ok(mut c) => {
+            Ok((_, mut c)) => {
                 match c
                     .append_entries(tonic::Request::new(proto::RaftMessage {
                         payload: Vec::new(),
@@ -1153,24 +1184,42 @@ mod tests {
         assert!(map.contains_key(&(1, "old:1".to_string())));
     }
 
-    #[tokio::test]
-    async fn evict_removes_only_the_targeted_entry() {
-        let pool: Arc<Mutex<HashMap<(u64, String), u8>>> = Arc::new(Mutex::new(HashMap::new()));
-        {
-            let mut guard = pool.lock().await;
-            guard.insert((1, "a:1".to_string()), 0);
-            guard.insert((2, "b:2".to_string()), 0);
-        }
-        evict(&pool, 1, "a:1").await;
-        let guard = pool.lock().await;
-        assert!(!guard.contains_key(&(1, "a:1".to_string())));
-        assert!(guard.contains_key(&(2, "b:2".to_string())));
+    /// A dial that never ends. The tests use it only for its identity.
+    fn new_dial() -> PeerDial {
+        futures::future::pending().boxed().shared()
     }
 
-    fn seeded_pool() -> Arc<Mutex<HashMap<(u64, String), u8>>> {
-        let pool = Arc::new(Mutex::new(HashMap::new()));
-        pool.try_lock().unwrap().insert((1, "a:1".to_string()), 0);
-        pool
+    async fn insert(pool: &Pool, target: NodeId, addr: &str) -> PooledDial {
+        let entry = PooledDial {
+            pool: pool.clone(),
+            key: (target, addr.to_string()),
+            dial: new_dial(),
+        };
+        let mut guard = pool.lock().await;
+        guard.insert(entry.key.clone(), entry.dial.clone());
+        entry
+    }
+
+    #[tokio::test]
+    async fn evict_removes_only_the_targeted_entry() {
+        let pool = Pool::default();
+        let first = insert(&pool, 1, "a:1").await;
+        let second = insert(&pool, 2, "b:2").await;
+        first.evict().await;
+        let guard = pool.lock().await;
+        assert!(!guard.contains_key(&first.key));
+        assert!(guard.contains_key(&second.key));
+    }
+
+    #[tokio::test]
+    async fn evict_keeps_a_newer_dial_of_the_same_peer() {
+        let pool = Pool::default();
+        let old = insert(&pool, 1, "a:1").await;
+        let new = insert(&pool, 1, "a:1").await;
+        old.evict().await;
+        assert!(pool.lock().await[&new.key].ptr_eq(&new.dial));
+        new.evict().await;
+        assert!(pool.lock().await.is_empty());
     }
 
     // A call that never resolves must be cut at the hard-TTL deadline and
@@ -1180,38 +1229,41 @@ mod tests {
     // complete the call.
     #[tokio::test]
     async fn unary_call_deadline_elapse_evicts_and_reports_unreachable() {
-        let pool = seeded_pool();
+        let pool = Pool::default();
+        let entry = insert(&pool, 1, "a:1").await;
         let never = std::future::pending::<Result<tonic::Response<u8>, tonic::Status>>();
-        let err = unary_call(&pool, 1, "a:1", Duration::from_millis(10), true, never)
+        let err = unary_call(&entry, Duration::from_millis(10), true, never)
             .await
             .expect_err("a never-resolving call must hit the deadline");
         assert!(matches!(err, RPCError::Unreachable(_)));
-        assert!(!pool.lock().await.contains_key(&(1, "a:1".to_string())));
+        assert!(!pool.lock().await.contains_key(&entry.key));
     }
 
     // A transport error inside the deadline propagates as `Network` (retry at
     // once) and also evicts the client.
     #[tokio::test]
     async fn unary_call_transport_error_evicts_and_reports_network() {
-        let pool = seeded_pool();
+        let pool = Pool::default();
+        let entry = insert(&pool, 1, "a:1").await;
         let failed = async { Err::<tonic::Response<u8>, _>(tonic::Status::unavailable("down")) };
-        let err = unary_call(&pool, 1, "a:1", Duration::from_secs(5), true, failed)
+        let err = unary_call(&entry, Duration::from_secs(5), true, failed)
             .await
             .expect_err("a transport error must propagate");
         assert!(matches!(err, RPCError::Network(_)));
-        assert!(!pool.lock().await.contains_key(&(1, "a:1".to_string())));
+        assert!(!pool.lock().await.contains_key(&entry.key));
     }
 
     // A successful call returns the decoded body and must NOT evict the client.
     #[tokio::test]
     async fn unary_call_success_returns_body_and_keeps_client() {
-        let pool = seeded_pool();
+        let pool = Pool::default();
+        let entry = insert(&pool, 1, "a:1").await;
         let ok = async { Ok(tonic::Response::new(42u8)) };
-        let body = unary_call(&pool, 1, "a:1", Duration::from_secs(5), true, ok)
+        let body = unary_call(&entry, Duration::from_secs(5), true, ok)
             .await
             .expect("a successful call returns its body");
         assert_eq!(body, 42);
-        assert!(pool.lock().await.contains_key(&(1, "a:1".to_string())));
+        assert!(pool.lock().await.contains_key(&entry.key));
     }
 
     /// A call to an address that answers no SYN must end at the deadline of the
