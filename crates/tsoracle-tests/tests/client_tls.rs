@@ -29,7 +29,7 @@
 #![cfg(any(feature = "tls-rustls", feature = "tls-native"))]
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tonic::transport::{Certificate, ClientTlsConfig, Identity, ServerTlsConfig};
 use tsoracle_core::{Epoch, PeerEndpoint};
 use tsoracle_server::Server;
@@ -395,7 +395,15 @@ async fn leader_hint_rejects_plaintext_under_tls_config() {
     .await
     .expect("client connect");
 
+    let called_at = Instant::now();
     let result = client.get_ts().await;
+    // A forbidden hint is no sign of an election, so the call does not wait until its limit.
+    let limit = tsoracle_client::RetryPolicy::default().overall_deadline;
+    assert!(
+        called_at.elapsed() < limit / 2,
+        "after {:?}",
+        called_at.elapsed()
+    );
     match result {
         Err(tsoracle_client::ClientError::Rpc(status))
             if status.code() == tonic::Code::FailedPrecondition => {}

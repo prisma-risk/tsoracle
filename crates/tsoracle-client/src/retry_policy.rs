@@ -27,21 +27,20 @@
 //! value is pushed down to `tonic::transport::Endpoint::connect_timeout`
 //! and `Endpoint::timeout` so the transport layer also surfaces
 //! `DeadlineExceeded` rather than parking on an OS-default TCP timeout.
-//! `overall_deadline` bounds the whole `issue_rpc` call across all
-//! candidate endpoints — the retry loop short-circuits once it elapses,
-//! so a flapping leader cannot stretch a single caller's `request.await`
-//! across many RTTs. `max_attempts` caps the number of *failed* attempts
-//! (dialed endpoints that returned an error), floored at the initial worklist
-//! size so a single cold-cache sweep always dials every known endpoint at
-//! least once; it does not charge leader-hint redirects (issue #340).
+//! `overall_deadline` bounds the whole call across all candidate endpoints,
+//! from the arrival of the caller — the retry loop short-circuits once it
+//! elapses, so a flapping leader cannot stretch a single caller's
+//! `request.await` across many RTTs. `max_attempts` caps the number of *failed* attempts
+//! (dialed endpoints that returned an error) in one pass over the endpoints,
+//! floored at the worklist size so one sweep always dials every known endpoint
+//! at least once; it does not charge leader-hint redirects (issue #340).
 //! Pathological leader-hint redirect chains are bounded separately — by the
 //! worklist visited-set, the `overall_deadline`, the per-pass
 //! `MAX_LEADER_REDIRECTS` cap, and the absolute, cross-pass
 //! `MAX_TOTAL_LEADER_REDIRECTS` backstop in `crate::retry`.
-//! `base_backoff` is
-//! the unit for the jittered exponential backoff applied between
-//! attempts when the previous attempt returned `Unavailable` or
-//! `DeadlineExceeded` — see `crate::retry::issue_rpc`. `leader_ttl`
+//! `base_backoff` is the unit for the jittered exponential backoff applied
+//! after an attempt that found its endpoint out of service, and between two
+//! passes over the endpoints — see `crate::retry`. `leader_ttl`
 //! caps how long a cached leader endpoint may be retained without a
 //! successful RPC against it; past the TTL the cache is treated as
 //! empty and the worklist falls back to the configured endpoint order.
@@ -56,15 +55,27 @@ use std::time::Duration;
 /// your deployment (for example, longer `per_attempt_deadline` for
 /// cross-region servers, or tighter `overall_deadline` for
 /// latency-sensitive paths).
+///
+/// # A cluster without a leader
+///
+/// While the servers report that no leader serves, a call of
+/// [`crate::Client::get_ts`], [`crate::Client::get_ts_batch`],
+/// [`crate::Client::get_seq`] or [`crate::Client::get_seq_batch`] does not end
+/// with an error. It waits, with a backoff, and asks the endpoints again until
+/// `overall_deadline`. Only then does it return the `FAILED_PRECONDITION` of the
+/// servers. A pool in which no server answers still fails after one pass.
 #[derive(Debug, Clone)]
 pub struct RetryPolicy {
-    /// Maximum number of *failed* attempts `issue_rpc` will make before
-    /// returning the last error — that is, endpoints dialed that returned
-    /// an error, not total loop iterations.
+    /// Maximum number of *failed* attempts that one pass over the endpoints
+    /// makes — that is, endpoints dialed that returned an error, not total
+    /// loop iterations. A call makes one pass, except while a reachable server
+    /// reports that no leader serves: then the call waits and makes a further
+    /// pass, until the `overall_deadline`. Each pass has its own budget, so an
+    /// endpoint that stays down during an election cannot end the wait.
     ///
-    /// The budget is floored at the size of the initial worklist (the cached
-    /// leader, if fresh, plus the configured endpoints), so a single
-    /// cold-cache sweep always dials every endpoint at least once even when
+    /// The budget is floored at the size of the worklist (the cached
+    /// leader, if fresh, plus the configured endpoints), so one sweep always
+    /// dials every endpoint at least once even when
     /// `max_attempts` is smaller than the endpoint count. Without this floor,
     /// the randomly seeded rotation offset in `ChannelPool::iter_round_robin`
     /// could leave the only reachable endpoint untried whenever a pool has
@@ -85,17 +96,30 @@ pub struct RetryPolicy {
     /// `tokio::time::timeout` for user-supplied
     /// [`crate::ClientBuilder::channel_connector`] closures.
     pub per_attempt_deadline: Duration,
-    /// Wall-clock deadline for the entire `issue_rpc` call. Once
-    /// elapsed, the retry loop returns the last observed error rather
-    /// than starting another attempt — even if `max_attempts` and the
+    /// Wall-clock deadline for the entire call, from the moment at which the
+    /// caller starts it. This is also the longest time that a call waits for a
+    /// leader. Once elapsed, the retry loop returns the last observed error
+    /// rather than starting another attempt — even if `max_attempts` and the
     /// worklist still have headroom.
+    ///
+    /// The timestamp calls of one client share their requests. The time that a
+    /// call waits behind the request of other callers counts too.
+    ///
+    /// A sequence call starts no new attempt in the last `per_attempt_deadline`
+    /// of this time, so it can report earlier that no leader serves.
     pub overall_deadline: Duration,
-    /// Base unit for the jittered exponential backoff applied between
-    /// attempts whose last error was `Unavailable` or `DeadlineExceeded`.
-    /// The actual sleep is `rand_uniform(0, base_backoff * 2^attempt)`,
-    /// capped internally at [`RetryPolicy::MAX_BACKOFF`] so a long
-    /// `base_backoff` plus a high attempt count cannot consume the
-    /// overall deadline in a single sleep.
+    /// Base unit for the jittered exponential backoff. The client applies it
+    /// after an attempt that got no answer of a server, or the answer
+    /// `Unavailable` or `DeadlineExceeded`, and between two passes over the
+    /// endpoints. The actual sleep is `rand_uniform(0, base_backoff * 2^n)`,
+    /// where `n` counts the failed attempts or the passes. It is capped
+    /// internally at [`RetryPolicy::MAX_BACKOFF`] so a long `base_backoff`
+    /// plus a high count cannot consume the overall deadline in a single sleep.
+    ///
+    /// The wait between two passes takes at least 1 ms, also when
+    /// `base_backoff` is zero. Only the last wait of a call can be shorter.
+    /// Without this limit, a call would ask all endpoints again and again
+    /// without a pause while no server leads.
     pub base_backoff: Duration,
     /// Freshness bound on the cached leader endpoint. The cache is
     /// touched on every successful RPC against the cached leader, so a
@@ -134,55 +158,6 @@ impl Default for RetryPolicy {
             leader_ttl: Duration::from_secs(30),
         }
     }
-}
-
-/// Classify an error as a transport-layer problem with the connection
-/// itself: the peer was unreachable (`Unavailable`), the attempt timed out
-/// (`DeadlineExceeded` — including a half-open connection that black-holes
-/// until the per-attempt deadline rather than failing fast), or the
-/// transport failed to establish (`Transport`). Deterministic failures
-/// (`Internal`, `Unauthenticated`, a user-supplied connector's own error,
-/// `DriverGone`, etc.) are not transport problems.
-///
-/// This single predicate drives two policies that happen to share the same
-/// trigger today — backing off before the next attempt
-/// ([`should_backoff`]) and evicting the cached channel after the RPC fails
-/// (`crate::attempt::attempt`, issue #239). Keeping one definition means the
-/// two cannot silently drift apart; if they ever need to diverge, that must
-/// be a deliberate edit here.
-pub(crate) fn is_transport_failure(error: &crate::error::ClientError) -> bool {
-    use crate::error::ClientError;
-    match error {
-        ClientError::Rpc(status) => matches!(
-            status.code(),
-            tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
-        ),
-        // `TransportFanout` is the fanned-out copy of a `Transport` failure
-        // (a coalesced sibling waiter's view), so it carries the same
-        // transport-failure semantics.
-        ClientError::Transport(_) | ClientError::TransportFanout(_) => true,
-        ClientError::NoReachableEndpoints
-        | ClientError::InvalidEndpoint(_)
-        | ClientError::InvalidCount(_)
-        | ClientError::Connector(_)
-        | ClientError::DriverGone
-        // Dense-sequence errors are pre-commit-certain deterministic rejections,
-        // not transport failures; they do not trigger backoff or channel eviction.
-        | ClientError::SeqUncertain
-        | ClientError::InvalidSeqKey => false,
-    }
-}
-
-/// Decide whether to back off before the next attempt based on the last
-/// error. Backoff applies to exactly the transport-failure class (see
-/// [`is_transport_failure`]): those are the "service unavailable"-style
-/// failures where pausing before retrying de-correlates a thundering herd.
-/// Other failures are deterministic — the next endpoint is tried
-/// immediately without sleep.
-/// Kept as the policy seam for future divergence from channel eviction.
-#[inline]
-pub(crate) fn should_backoff(error: &crate::error::ClientError) -> bool {
-    is_transport_failure(error)
 }
 
 /// Jittered exponential backoff. The returned duration is uniformly
@@ -293,35 +268,5 @@ mod tests {
             max > min,
             "jittered_backoff must produce a distribution; min={min:?}, max={max:?}"
         );
-    }
-
-    #[test]
-    fn should_backoff_matches_documented_status_codes() {
-        use crate::error::ClientError;
-        assert!(should_backoff(&ClientError::Rpc(
-            tonic::Status::unavailable("u")
-        )));
-        assert!(should_backoff(&ClientError::Rpc(
-            tonic::Status::deadline_exceeded("d")
-        )));
-        assert!(!should_backoff(&ClientError::Rpc(tonic::Status::internal(
-            "i"
-        ))));
-        assert!(!should_backoff(&ClientError::Rpc(
-            tonic::Status::failed_precondition("fp")
-        )));
-        assert!(!should_backoff(&ClientError::NoReachableEndpoints));
-        // `TransportFanout` is the coalesced-waiter copy of a `Transport`
-        // failure and must stay in the transport-failure class — distinct
-        // from the `NoReachableEndpoints` case directly above, which the
-        // fanout previously collapsed into (issue #241).
-        assert!(should_backoff(&ClientError::TransportFanout("t".into())));
-        assert!(!should_backoff(&ClientError::InvalidEndpoint("e".into())));
-        assert!(!should_backoff(&ClientError::InvalidCount(0)));
-        // `DriverGone` is deterministic: the local driver task is dead,
-        // so retrying without sleeping wouldn't gain anything (every
-        // retry returns `DriverGone` immediately until the `Client` is
-        // rebuilt). Sleeping would just delay the inevitable.
-        assert!(!should_backoff(&ClientError::DriverGone));
     }
 }

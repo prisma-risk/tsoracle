@@ -25,26 +25,30 @@
 //!
 //! The worklist starts with the cached leader (if any, and only while
 //! still inside `RetryPolicy::leader_ttl`) followed by configured
-//! endpoints. On a NOT_LEADER response carrying a LeaderHint pointing
-//! at an unvisited endpoint, that endpoint is pushed to the FRONT of
-//! the worklist so we retry the hinted leader immediately — not at
-//! the end of the round-robin pass, which would leave the current
-//! call to fail if the hinted endpoint wasn't otherwise in the queue.
+//! endpoints. A cached leader that failed goes last instead of first (see
+//! `CachedLeader` in [`crate::channel_pool`]). On a NOT_LEADER response
+//! carrying a LeaderHint pointing at an unvisited endpoint, that endpoint is
+//! pushed to the FRONT of the worklist so we retry the hinted leader
+//! immediately — not at the end of the round-robin pass, which would leave the
+//! current call to fail if the hinted endpoint was not otherwise in the queue.
 //!
 //! Classifying a NOT_LEADER reply — leader-hint decoding, the epoch-monotone
 //! gate that drops a stale-epoch hint, and the plaintext-downgrade guard —
 //! lives in [`crate::leader_hint`], co-located with the cache write it gates.
 //!
 //! Queue bookkeeping (the worklist, the visited-set dedup, and
-//! push-front-on-hint steering) lives in [`crate::worklist::Worklist`]; the
-//! deadline arithmetic lives in [`crate::budget`]; one `(connect, get_ts)`
-//! attempt and its channel eviction live in [`crate::attempt`]. This module
-//! owns only the loop and its policy decisions.
+//! push-front-on-hint steering) lives in [`crate::worklist::Worklist`]. What a
+//! pass learned, and thus whether the call waits for an election, lives in
+//! [`crate::pass::Pass`]. The deadline arithmetic and the wait between two passes
+//! live in [`crate::budget`]. One `(connect, request)` attempt and its channel
+//! eviction live in [`crate::attempt`], where the
+//! [`Request`](crate::attempt::Request) trait holds what differs between the
+//! RPCs. This module owns only the loop and its policy decisions.
 //!
 //! Three deadlines bound the loop, governed by [`crate::RetryPolicy`] and
 //! enforced by [`Budget`] / [`crate::budget::PairBudget`]:
 //!
-//! - `per_attempt_deadline`: each `(pool.client, client.get_ts)` pair is
+//! - `per_attempt_deadline`: each `(connect, request)` pair is
 //!   wrapped in `tokio::time::timeout`. Same value is pushed to the
 //!   tonic `Endpoint::connect_timeout` / `Endpoint::timeout` for the
 //!   built-in transport paths so the transport layer also fails fast.
@@ -52,8 +56,8 @@
 //!   loop exits before starting any attempt that would push past it,
 //!   even when `max_attempts` and the worklist still have headroom.
 //! - `max_attempts`: caps the number of *failed* attempts (dialed
-//!   endpoints that returned an error), but never below the size of the
-//!   initial worklist — a single cold-cache sweep always dials every
+//!   endpoints that returned an error) in one pass over the worklist, but
+//!   never below the size of the worklist — one sweep always dials every
 //!   endpoint it knows about at least once. Because `iter_round_robin`
 //!   starts the configured tail at a randomly seeded rotation offset, a
 //!   pool with more configured endpoints than `max_attempts` would
@@ -65,37 +69,38 @@
 //!   `overall_deadline` — so a legitimate failover redirect chain can still
 //!   reach the live leader (issue #340) while a pathological one is bounded by
 //!   the deadline: the client rides out the churn, then surfaces the redirect
-//!   status (see "Riding out a leader election" on [`issue_rpc`]).
+//!   status (see "Riding out a leader election" on [`issue`]).
 //!
-//! Between attempts whose last error is `Unavailable`,
-//! `DeadlineExceeded`, or a transport-layer failure, the loop sleeps a
-//! jittered exponential backoff. FAILED_PRECONDITION-with-hint redirects
-//! do not back off — the next endpoint is known and the redirect is
-//! part of normal discovery.
+//! After an attempt that found its endpoint out of reach, the loop sleeps a
+//! jittered exponential backoff (see [`NotServed::is_out_of_reach`]).
+//! FAILED_PRECONDITION-with-hint redirects do not back off — the next endpoint
+//! is known and the redirect is part of normal discovery.
 //!
-//! A transport-class RPC failure evicts the endpoint's cached channel
+//! A failure of the RPC itself also evicts the endpoint's cached channel
 //! (in [`crate::attempt`], via [`ChannelPool::evict_if_current`]) so the
 //! next attempt re-dials and re-resolves rather than reusing a channel
 //! pinned to a now-dead address
 //! (issue #239: a static tonic `Endpoint` resolves once and never
 //! re-resolves, so a pod-replaced endpoint would otherwise keep the dead
-//! channel and its background reconnect task forever). Application errors
-//! such as `Internal` leave the channel cached — the connection is healthy.
+//! channel and its background reconnect task forever). The answer of a server
+//! leaves the channel cached — the connection is healthy. [`crate::arrival`]
+//! records whether an answer arrived.
 
 use std::time::Duration;
 
-use crate::attempt::{AttemptOutcome, HintUnusableReason, attempt};
-use crate::budget::{Budget, PairBudget};
+use tokio::time::Instant;
+
+use crate::attempt::{Attempt, GetTs, Request, attempt};
+use crate::budget::Budget;
 use crate::channel_pool::ChannelPool;
 use crate::error::ClientError;
-use crate::leader_hint::classify_not_leader_hint;
+use crate::pass::{LastError, NotServed, Pass};
 use crate::response::TimestampRange;
-use crate::retry_policy::{is_transport_failure, jittered_backoff, should_backoff};
-use crate::seq_attempt::{SeqAttemptOutcome, SeqBlock, classify_seq_status};
-use crate::worklist::Worklist;
+use crate::retry_policy::jittered_backoff;
+use crate::seq_attempt::{GetSeq, GetSeqBatch, SeqBlock};
 
 /// Ceiling on actionable leader-hint pivots within a single re-poll *pass* of
-/// `issue_rpc`.
+/// `issue`.
 ///
 /// Issue #340 deliberately stopped charging leader-hint redirects against
 /// [`RetryPolicy::max_attempts`](crate::RetryPolicy::max_attempts) so a
@@ -103,14 +108,14 @@ use crate::worklist::Worklist;
 /// the per-pass redirect chain so a malicious or persistently flapping peer that
 /// returns a fresh, never-visited hint on every dial cannot churn connections
 /// unboundedly within one pass. Hitting the cap is treated as an in-progress
-/// leadership transfer: the pass ends and `issue_rpc` rides out the churn across
+/// leadership transfer: the pass ends and `issue` rides out the churn across
 /// further passes, bounded overall by `overall_deadline` and the absolute
 /// [`MAX_TOTAL_LEADER_REDIRECTS`] backstop. The cap is far above any real
 /// failover, which dedups via the worklist visited-set and settles in a few hops.
 const MAX_LEADER_REDIRECTS: u32 = 16;
 
 /// Absolute ceiling on actionable leader-hint pivots across *all* re-poll passes
-/// of a single `issue_rpc` call.
+/// of a single `issue` call.
 ///
 /// The per-pass [`MAX_LEADER_REDIRECTS`] cap resets each pass and a cap hit rides
 /// out across further passes (it is treated as a churning leadership transfer),
@@ -125,27 +130,94 @@ const MAX_LEADER_REDIRECTS: u32 = 16;
 ///
 /// Set far above any legitimate failover. A genuine leadership transfer settles
 /// in a few hops; a genuinely-electing cluster with no leader to point at signals
-/// via [`AttemptOutcome::NoLeaderYet`], which consumes no redirect budget and so
+/// via `NotLeader::NoLeaderYet`, which consumes no redirect budget and so
 /// still rides out for the full `overall_deadline`. Only a peer that keeps
 /// emitting fresh, actionable hints — the redirect-churn attack — reaches this
 /// cap, so `MAX_LEADER_REDIRECTS * 4` is generous headroom for any real cluster.
 const MAX_TOTAL_LEADER_REDIRECTS: u32 = MAX_LEADER_REDIRECTS * 4;
 
 /// Issue one `GetTs`, retrying across endpoints and following leader hints.
+/// See [`issue`]. The driver sets `deadline`, because its callers waited before
+/// this call.
+pub(crate) async fn issue_rpc(
+    pool: &ChannelPool,
+    count: u32,
+    deadline: Instant,
+) -> Result<TimestampRange, ClientError> {
+    let budget = Budget::until(deadline, pool.retry_policy());
+    issue(pool, &GetTs { count }, budget).await
+}
+
+/// Issue one `GetSeq(key, count)` with the dense retry policy.
+///
+/// The loop is the one of [`issue_rpc`]. The request is not repeatable, so the
+/// policy sends it again only when the last attempt proves that it changed
+/// nothing:
+///
+/// - The connect phase failed, so the request did not leave the client.
+/// - The server answered that it does not lead, with a leader-hint trailer. An
+///   older openraft server can send this answer also after the append, so the
+///   servers must be upgraded before the clients.
+///
+/// A definitive rejection of the leader (`crate::seq_attempt`) ends the call
+/// after one pass. The client uses only a status that arrived from the server
+/// (`crate::arrival`). Every other failure after the send returns
+/// `SeqUncertain` immediately. A commit may have occurred; retrying
+/// transparently would risk silently spending a second block.
+///
+/// "Sent" is determined by whether `pool.channel_with_cell` succeeded (i.e., a
+/// channel was acquired and the RPC future was created). Once we hold a live
+/// channel and issue the RPC, any subsequent failure is ambiguous.
+pub(crate) async fn issue_seq_rpc(
+    pool: &ChannelPool,
+    key: &str,
+    count: u32,
+) -> Result<SeqBlock, ClientError> {
+    let budget = Budget::start_with_full_attempts(pool.retry_policy());
+    issue(pool, &GetSeq { key, count }, budget).await
+}
+
+/// Issue one `GetSeqBatch(entries)` with the dense retry policy of
+/// [`issue_seq_rpc`].
+///
+/// **Non-idempotent (whole batch):** the server contract is all-or-nothing (one
+/// atomic apply for the entire batch), so `SeqUncertain` means the batch may or
+/// may not have committed; the caller must reconcile before re-issuing. There is
+/// never a partial mix to untangle.
+pub(crate) async fn issue_seq_batch_rpc(
+    pool: &ChannelPool,
+    entries: &[(&str, u32)],
+) -> Result<Vec<SeqBlock>, ClientError> {
+    let budget = Budget::start_with_full_attempts(pool.retry_policy());
+    issue(pool, &GetSeqBatch { entries }, budget).await
+}
+
+/// Send `request` until an endpoint serves it, an answer is final, or `budget`
+/// ends.
 ///
 /// # Riding out a leader election
 ///
-/// When a pass over the worklist ends without a timestamp, `issue_rpc` re-polls
+/// When a pass over the worklist ends without an answer, `issue` re-polls
 /// (backing off, bounded by `overall_deadline`) **only** if that pass saw a
-/// reachable server report an in-progress election: a NOT_LEADER that names no leader
-/// (`AttemptOutcome::NoLeaderYet`), a `HintUnusable { reason: StaleEpoch }`, or the
-/// `MAX_LEADER_REDIRECTS` cap being hit (a churning leadership transfer). A pass
-/// that only hit transport failures or deterministic hint rejections
-/// (`HintUnusable { reason: Rejected }`) does not re-poll — a genuinely-unreachable pool still fails
-/// fast. `failed_attempts` and the last error persist across passes (so
-/// `max_attempts` keeps its whole-call meaning and the surfaced error is the
-/// real NOT_LEADER / transport status, never `NoReachableEndpoints`); the
-/// worklist and the per-pass redirect budget reset each pass.
+/// reachable server report an in-progress election:
+///
+/// - a NOT_LEADER that names no leader (`NotLeader::NoLeaderYet`);
+/// - a hint that names a leader which this pass asked, and which does not lead
+///   or gave no answer: the peer did not see yet that its leader is lost;
+/// - a hint that cannot outrank the cached leader (`StaleEpoch`);
+/// - the `MAX_LEADER_REDIRECTS` cap being hit (a churning leadership transfer).
+///
+/// A leader that gives a final answer, such as `Unimplemented`, ends the call
+/// after one pass: it serves, and the answer does not change. [`NotServed`]
+/// separates these results. A pass that only hit transport failures or
+/// deterministic hint rejections does not re-poll either — a
+/// genuinely-unreachable pool still fails fast. The last error persists across
+/// passes, so the surfaced error is the real NOT_LEADER / transport status,
+/// never `NoReachableEndpoints`. The worklist, the redirect budget and the
+/// failed-attempt budget reset each pass. An election is over only after some
+/// passes, and a killed leader fails one attempt in each of them, so a budget
+/// for the whole call would end the wait too early. `overall_deadline` and the
+/// growing backoff between the passes bound the number of requests.
 ///
 /// Leader-hint redirects are bounded twice over: the per-pass
 /// [`MAX_LEADER_REDIRECTS`] cap (which rides out a churning transfer) and the
@@ -157,840 +229,198 @@ const MAX_TOTAL_LEADER_REDIRECTS: u32 = MAX_LEADER_REDIRECTS * 4;
 ///
 /// The election signal is recorded separately and is *sticky*: if a reachable
 /// server ever reported an in-progress election, that NOT_LEADER status is
-/// surfaced in preference to a later transport-class straggler (e.g. a
+/// surfaced in preference to a later [`LastError::OutOfReach`] (e.g. a
 /// `DeadlineExceeded` on the final attempt whose budget the overall deadline
 /// squeezed to near zero). See [`surface_error`] for the full precedence.
-pub(crate) async fn issue_rpc(
+async fn issue<R: Request>(
     pool: &ChannelPool,
-    count: u32,
-) -> Result<TimestampRange, ClientError> {
-    let policy = pool.retry_policy().clone();
-    let budget = Budget::start(&policy);
-    // Persist across passes: the overall-deadline budget, the last error
-    // surfaced, and the failed-attempt budget (so `RetryPolicy::max_attempts`
-    // keeps its documented whole-call meaning — see the field's rustdoc).
-    let mut last_err: Option<ClientError> = None;
-    // The most recent in-progress-election signal — a NOT_LEADER that names no leader,
-    // a stale leader hint, or the redirect cap being hit. Tracked separately
-    // from `last_err` because it is *sticky*: a later transport-class straggler
-    // (typically a `DeadlineExceeded` on the final attempt, whose budget the
-    // overall deadline has squeezed to near zero) must not bury the cluster's
-    // own "no leader yet" diagnosis. See `surface_error` for the precedence.
+    request: &R,
+    mut budget: Budget,
+) -> Result<R::Answer, ClientError> {
+    let policy = pool.retry_policy();
+    let mut last_err: Option<LastError> = None;
     let mut election_signal: Option<tonic::Status> = None;
-    let mut failed_attempts: u32 = 0;
     // Absolute, whole-call leader-hint pivot count (persists across passes,
-    // unlike the per-pass `redirects` below). Once it reaches
-    // `MAX_TOTAL_LEADER_REDIRECTS` the call stops following hints and fails fast,
-    // so a peer churning fresh hints cannot redirect us for the whole deadline.
+    // unlike the per-pass `redirects` below).
     let mut total_redirects: u32 = 0;
-    // The failed-attempt cap is floored at the initial worklist size so one
-    // cold sweep always dials every configured endpoint at least once even when
-    // `max_attempts` is smaller (issue #404). Computed once from the first
-    // pass's endpoint set.
-    let mut attempt_cap: usize = 0;
-    let mut pass: u32 = 0;
+    let mut pass_number: u32 = 0;
 
-    'passes: loop {
+    loop {
         // Reset per pass: a fresh worklist (fresh visited-set), the redirect
         // budget (so a settled cluster can be reached after an earlier pass hit
-        // the cap — see the design spec), and the election signal.
-        let initial_endpoints = pool.iter_round_robin();
-        if pass == 0 {
-            attempt_cap = policy.max_attempts.max(initial_endpoints.len());
-        }
-        let mut worklist = Worklist::new(initial_endpoints);
+        // the cap), and the failed-attempt budget (so an endpoint that stays
+        // down during an election cannot end the wait for the new leader). The
+        // failed-attempt cap is floored at the worklist size so one sweep always
+        // dials every configured endpoint at least once even when `max_attempts`
+        // is smaller (issue #404).
+        let endpoints = pool.iter_round_robin();
+        let attempt_cap = policy.max_attempts.max(endpoints.len());
+        let mut failed_attempts: u32 = 0;
         let mut redirects: u32 = 0;
-        let mut saw_election_signal = false;
+        let mut pass = Pass::new(endpoints);
 
-        while let Some(endpoint) = worklist.next() {
+        while let Some(endpoint) = pass.next() {
             if failed_attempts as usize >= attempt_cap {
                 break;
             }
             let Some(attempt_budget) = budget.next_attempt() else {
-                // Overall deadline reached; do not start another attempt.
                 break;
             };
 
             #[cfg(feature = "tracing")]
             tracing::debug!(
                 endpoint = %endpoint,
-                count,
+                ?request,
                 failed_attempts,
-                pass,
+                pass = pass_number,
                 budget_ms = attempt_budget.as_millis() as u64,
-                "tsoracle-client: dispatching GetTs to endpoint",
+                "tsoracle-client: dispatching request to endpoint",
             );
 
-            match attempt(pool, &endpoint, count, attempt_budget).await {
-                AttemptOutcome::Ok { range, epoch } => {
+            let reason = match attempt(pool, &endpoint, request, attempt_budget).await {
+                Attempt::Served { answer, epoch } => {
                     pool.record_success(&endpoint, epoch);
-                    return Ok(range);
+                    return Ok(answer);
                 }
-                AttemptOutcome::LeaderHint {
-                    endpoint: hinted_endpoint,
-                    epoch: hint_epoch,
-                } => {
-                    let _ = hint_epoch;
-                    // Absolute, deadline-independent backstop. Unlike the
-                    // per-pass cap below (which rides out a churning transfer),
-                    // exhausting the whole-call pivot budget is terminal: a peer
-                    // that keeps emitting fresh, actionable hints is treated as
-                    // adversarial or permanently flapping, so we surface the
-                    // redirect rejection and stop — never dialling its hints for
-                    // the whole `overall_deadline`. A real cluster settles far
-                    // below this, and a leaderless cluster signals via
-                    // `NoLeaderYet` (no redirect charge), so this never bites a
-                    // legitimate failover or election ride-out.
-                    if total_redirects >= MAX_TOTAL_LEADER_REDIRECTS {
-                        #[cfg(feature = "metrics")]
-                        metrics::counter!("tsoracle.client.leader_redirect_total_cap.total")
-                            .increment(1);
-                        #[cfg(feature = "tracing")]
-                        tracing::warn!(
-                            from = %endpoint,
-                            to = %hinted_endpoint,
-                            max_total_redirects = MAX_TOTAL_LEADER_REDIRECTS,
-                            "tsoracle-client: absolute leader-hint redirect cap reached; failing fast",
-                        );
-                        last_err = Some(ClientError::Rpc(tonic::Status::failed_precondition(
-                            format!(
-                                "absolute leader-hint redirect cap ({MAX_TOTAL_LEADER_REDIRECTS}) \
-                                 reached across passes before finding the live leader"
-                            ),
-                        )));
-                        break 'passes;
+                // The request possibly changed the state of the server: surface
+                // immediately, never retry.
+                Attempt::Uncertain => return Err(ClientError::SeqUncertain),
+                Attempt::NotServed(reason) => reason,
+            };
+            // A peer that does not lead is known discovery progress, not a
+            // failure — no budget charge, no in-pass backoff (issue #340).
+            let backs_off = match &reason {
+                NotServed::DoesNotLead(_) => None,
+                NotServed::NoAnswer(_) | NotServed::Final(_) | NotServed::Unusable(_) => {
+                    Some(reason.is_out_of_reach())
+                }
+            };
+            let named_leader = pass.record(&endpoint, reason);
+            if let Some(backs_off) = backs_off {
+                if backs_off {
+                    let backoff = jittered_backoff(policy.base_backoff, failed_attempts);
+                    let sleep_for = budget.clamp_backoff(backoff);
+                    if sleep_for > Duration::ZERO {
+                        tokio::time::sleep(sleep_for).await;
                     }
-                    if redirects >= MAX_LEADER_REDIRECTS {
-                        #[cfg(feature = "metrics")]
-                        metrics::counter!("tsoracle.client.leader_redirect_cap.total").increment(1);
-                        #[cfg(feature = "tracing")]
-                        tracing::warn!(
-                            from = %endpoint,
-                            to = %hinted_endpoint,
-                            max_redirects = MAX_LEADER_REDIRECTS,
-                            "tsoracle-client: leader-hint redirect cap reached this pass",
-                        );
-                        let status = tonic::Status::failed_precondition(format!(
-                            "leader-hint redirect cap ({MAX_LEADER_REDIRECTS}) reached \
-                             before finding the live leader"
-                        ));
-                        election_signal = Some(status.clone());
-                        last_err = Some(ClientError::Rpc(status));
-                        // A cluster that keeps hinting a not-yet-ready leader is
-                        // churning (CockroachDB-style transfer). Signal an
-                        // election so the worklist-empty handler backs off and
-                        // re-polls; `redirects` resets next pass, so once the
-                        // cluster settles a later pass reaches the leader.
-                        saw_election_signal = true;
-                        break;
-                    }
-                    redirects += 1;
-                    total_redirects = total_redirects.saturating_add(1);
-                    #[cfg(feature = "metrics")]
-                    metrics::counter!("tsoracle.client.leader_pivots.total").increment(1);
-                    #[cfg(feature = "tracing")]
-                    tracing::debug!(
-                        from = %endpoint,
-                        to = %hinted_endpoint,
-                        hint_epoch = ?hint_epoch,
-                        "tsoracle-client: pivoting to hinted leader",
-                    );
-                    worklist.redirect_to(hinted_endpoint);
-                    continue;
                 }
-                AttemptOutcome::NoLeaderYet(status) => {
-                    // A reachable peer has no leader to redirect us to: the
-                    // cluster is (re-)electing. Signal it so the worklist-empty
-                    // handler rides out the election. Known progress, not a
-                    // throttled failure — no budget charge, no in-pass backoff.
-                    saw_election_signal = true;
-                    election_signal = Some(status.clone());
-                    last_err = Some(ClientError::Rpc(status));
-                    continue;
-                }
-                AttemptOutcome::HintUnusable { status, reason } => {
-                    if matches!(reason, HintUnusableReason::StaleEpoch) {
-                        #[cfg(feature = "metrics")]
-                        metrics::counter!("tsoracle.client.leader_hint.stale.total").increment(1);
-                        // A lagging peer pointed at an older-epoch leader —
-                        // transient cluster flux. Treat as an election signal so
-                        // the worklist-empty handler rides it out, and record it
-                        // as a sticky `election_signal` so a later budget-squeezed
-                        // transport straggler can't bury it (see `surface_error`);
-                        // do not charge the budget (issue #340). A deterministic
-                        // `Rejected` (malformed trailer / TLS-downgrade drop) sets
-                        // no signal, so a genuinely bad peer still fails fast.
-                        saw_election_signal = true;
-                        election_signal = Some(status.clone());
-                    }
-                    last_err = Some(ClientError::Rpc(status));
-                    continue;
-                }
-                AttemptOutcome::Err(err) => {
-                    let should_sleep = should_backoff(&err);
-                    last_err = Some(err);
-                    failed_attempts = failed_attempts.saturating_add(1);
-                    if should_sleep {
-                        let backoff = jittered_backoff(policy.base_backoff, failed_attempts - 1);
-                        let sleep_for = budget.clamp_backoff(backoff);
-                        if sleep_for > Duration::ZERO {
-                            tokio::time::sleep(sleep_for).await;
-                        }
-                    }
-                    continue;
-                }
+                failed_attempts = failed_attempts.saturating_add(1);
+                continue;
             }
+            let Some(leader) = named_leader else {
+                continue;
+            };
+            // The peer names a leader that failed in an earlier pass or call.
+            // This pass still asks it, after the endpoints that are not known to
+            // be lost.
+            if pool.distrusts(&leader) && pass.will_ask(&leader) {
+                continue;
+            }
+            // Absolute, deadline-independent backstop. Unlike the per-pass cap
+            // below (which rides out a churning transfer), exhausting the
+            // whole-call pivot budget is terminal: a peer that keeps emitting
+            // fresh, actionable hints is treated as adversarial or permanently
+            // flapping, so we surface the redirect rejection and stop — never
+            // dialling its hints for the whole `overall_deadline`.
+            if total_redirects >= MAX_TOTAL_LEADER_REDIRECTS {
+                #[cfg(feature = "metrics")]
+                metrics::counter!("tsoracle.client.leader_redirect_total_cap.total").increment(1);
+                #[cfg(feature = "tracing")]
+                tracing::warn!(
+                    from = %endpoint,
+                    to = %leader,
+                    max_total_redirects = MAX_TOTAL_LEADER_REDIRECTS,
+                    "tsoracle-client: absolute leader-hint redirect cap reached; failing fast",
+                );
+                return Err(ClientError::Rpc(tonic::Status::failed_precondition(
+                    format!(
+                        "absolute leader-hint redirect cap ({MAX_TOTAL_LEADER_REDIRECTS}) \
+                         reached across passes before finding the live leader"
+                    ),
+                )));
+            }
+            if redirects >= MAX_LEADER_REDIRECTS {
+                #[cfg(feature = "metrics")]
+                metrics::counter!("tsoracle.client.leader_redirect_cap.total").increment(1);
+                #[cfg(feature = "tracing")]
+                tracing::warn!(
+                    from = %endpoint,
+                    to = %leader,
+                    max_redirects = MAX_LEADER_REDIRECTS,
+                    "tsoracle-client: leader-hint redirect cap reached this pass",
+                );
+                // A cluster that keeps hinting a not-yet-ready leader is
+                // churning (CockroachDB-style transfer). Signal an election so
+                // the call backs off and re-polls; `redirects` resets next pass,
+                // so once the cluster settles a later pass reaches the leader.
+                pass.record_election(tonic::Status::failed_precondition(format!(
+                    "leader-hint redirect cap ({MAX_LEADER_REDIRECTS}) reached \
+                     before finding the live leader"
+                )));
+                break;
+            }
+            redirects += 1;
+            total_redirects += 1;
+            #[cfg(feature = "metrics")]
+            metrics::counter!("tsoracle.client.leader_pivots.total").increment(1);
+            #[cfg(feature = "tracing")]
+            tracing::debug!(
+                from = %endpoint,
+                to = %leader,
+                "tsoracle-client: pivoting to hinted leader",
+            );
+            pass.ask_next(leader);
         }
 
-        // The pass ended. Ride out only if a reachable server signalled an
-        // in-progress election this pass and the overall deadline still has
-        // room; otherwise fail fast (dead pool / deterministic rejection),
-        // surfacing the persisted last error.
-        if saw_election_signal && budget.next_attempt().is_some() {
-            let backoff = jittered_backoff(policy.base_backoff, pass);
-            let sleep_for = budget.clamp_backoff(backoff);
-            if sleep_for > Duration::ZERO {
-                tokio::time::sleep(sleep_for).await;
-            }
-            pass = pass.saturating_add(1);
-            continue;
+        let election = pass.election();
+        last_err = pass.into_error().or(last_err);
+        let is_election = election.is_some();
+        if let Some(status) = &election {
+            pool.last_refusal().record(status);
         }
-        break;
+        election_signal = election.or(election_signal);
+        // Ride out only an election; otherwise fail fast (dead pool, final
+        // answer, deterministic rejection).
+        let backoff = jittered_backoff(policy.base_backoff, pass_number);
+        if !is_election || !budget.wait_for_next_pass(backoff).await {
+            return Err(surface_error(election_signal, last_err));
+        }
+        pass_number = pass_number.saturating_add(1);
     }
-    Err(surface_error(election_signal, last_err))
 }
 
-/// Choose the error `issue_rpc` surfaces when a call ends without a timestamp.
+/// Choose the error `issue` surfaces when a call ends without an answer.
 ///
 /// Precedence, highest first:
-/// 1. A *non-transport* `last_err` — a deterministic server rejection
+/// 1. A [`LastError::Definite`] — a deterministic server rejection
 ///    (a malformed-hint `HintUnusable { reason: Rejected }`, a genuine
-///    `Internal`, …). The server
-///    spoke definitively about this request, so report it verbatim.
+///    `Internal`, …), an answer that the client cannot read, or an address or a
+///    connector that is not usable. It is specific, so report it verbatim.
 /// 2. The sticky `election_signal`, if one was ever recorded. A reachable
 ///    server told us "no leader yet" / pointed at a stale leader; that is the
 ///    most actionable diagnosis a caller can get, and it outranks a
-///    transport-class straggler. The motivating case: earlier passes record
+///    [`LastError::OutOfReach`]. The motivating case: earlier passes record
 ///    the election, then the overall deadline squeezes the final attempt's
 ///    budget to near zero so it times out with `DeadlineExceeded` — surfacing
 ///    that timeout would bury the real, actionable cluster state under an
 ///    artifact of our own budget.
-/// 3. The transport-class `last_err` (every attempt failed at the wire and no
-///    server ever reported an election).
+/// 3. A [`LastError::OutOfReach`] (no endpoint could serve and no server ever
+///    reported an election).
 /// 4. `NoReachableEndpoints` — the worklist emptied without a single attempt.
 fn surface_error(
     election_signal: Option<tonic::Status>,
-    last_err: Option<ClientError>,
+    last_err: Option<LastError>,
 ) -> ClientError {
     match last_err {
-        // A definitive, non-transport server status wins outright.
-        Some(err) if !is_transport_failure(&err) => err,
+        // A definite error wins outright.
+        Some(LastError::Definite(err)) => err,
         // Otherwise prefer the cluster's own election diagnosis, falling back
-        // to the transport error, then to "nothing was reachable".
+        // to the error of the endpoint, then to "nothing was reachable".
         last_err => election_signal
             .map(ClientError::Rpc)
-            .or(last_err)
+            .or(last_err.map(LastError::into_inner))
             .unwrap_or(ClientError::NoReachableEndpoints),
     }
-}
-
-/// Issue one `GetSeq(key, count)` with the dense retry policy.
-///
-/// Mirrors `issue_rpc`'s loop structure — per-attempt budget, overall deadline,
-/// redirect bounds, election ride-out — but applies the **non-idempotent dense
-/// retry policy**. Every outcome below is pre-commit-certain (the server
-/// rejected before any durable advance) except the explicitly-ambiguous one:
-///
-/// - `FAILED_PRECONDITION` with **no** leader-hint trailer → a definitive server
-///   rejection (e.g. `SeqOverflow`), surfaced as-is. Unlike the timestamp path,
-///   GetSeq overloads bare `FAILED_PRECONDITION`, so an absent trailer is *not*
-///   read as "no leader yet".
-/// - `FAILED_PRECONDITION` with a usable leader-endpoint hint → follow the hint
-///   within the redirect and attempt bounds.
-/// - `FAILED_PRECONDITION` whose hint names no leader endpoint → an election
-///   signal: the server does not lead and knows no leader. Ride it out without
-///   charging the attempt budget.
-/// - `FAILED_PRECONDITION` whose hint cannot outrank the cached leader (an
-///   older-epoch / epoch-less hint) → an election signal: ride it out without
-///   charging the attempt budget.
-/// - `FAILED_PRECONDITION` whose hint is malformed or unfollowable → a definitive
-///   rejection, surfaced fast (no ride-out).
-/// - `Unavailable` / `DeadlineExceeded` **after** the RPC was put on the wire →
-///   return `SeqUncertain` immediately. A commit may have occurred; retrying
-///   transparently would risk silently spending a second block.
-/// - A connect-phase failure **before** the RPC reached the wire → pre-commit-
-///   certain (no bytes sent); retried within the per-attempt budget and, if every
-///   attempt fails, surfaced as the last transport error.
-///
-/// "Sent" is determined by whether `pool.client_with_cell` succeeded (i.e., a
-/// channel was acquired and the RPC future was created). Once we hold a live
-/// channel and issue the RPC, any subsequent failure is ambiguous.
-pub(crate) async fn issue_seq_rpc(
-    pool: &ChannelPool,
-    key: &str,
-    count: u32,
-) -> Result<SeqBlock, ClientError> {
-    let policy = pool.retry_policy().clone();
-    let budget = Budget::start(&policy);
-    let mut last_err: Option<ClientError> = None;
-    let mut election_signal: Option<tonic::Status> = None;
-    let mut failed_attempts: u32 = 0;
-    let mut total_redirects: u32 = 0;
-    let mut attempt_cap: usize = 0;
-    let mut pass: u32 = 0;
-    // Whether at least one attempt has been issued this call. Gates the
-    // squeezed-budget ride-out guard below so that a tight `overall_deadline`
-    // still gets one attempt.
-    let mut issued_one = false;
-
-    'passes: loop {
-        let initial_endpoints = pool.iter_round_robin();
-        if pass == 0 {
-            attempt_cap = policy.max_attempts.max(initial_endpoints.len());
-        }
-        let mut worklist = Worklist::new(initial_endpoints);
-        let mut redirects: u32 = 0;
-        let mut saw_election_signal = false;
-
-        while let Some(endpoint) = worklist.next() {
-            if failed_attempts as usize >= attempt_cap {
-                break;
-            }
-            let Some(attempt_budget) = budget.next_attempt() else {
-                break;
-            };
-            // Non-idempotent ride-out guard: once at least one attempt has been
-            // issued, refuse to issue a sub-viable attempt whose budget the
-            // overall deadline has squeezed below a full per-attempt window. On
-            // the dense path such an attempt can only manufacture a post-send
-            // timeout (`SeqUncertain`), masking the sticky election signal and
-            // forcing a needless caller reconciliation. A never-issued RPC is
-            // unambiguous, so break and let `surface_error` return what the
-            // ride-out recorded. (`get_ts` tolerates the squeezed final attempt:
-            // its timeout is a transport `last_err` that `surface_error` already
-            // ranks below the election signal. The dense path cannot, because
-            // that timeout is `Uncertain` and returns immediately.)
-            if issued_one && attempt_budget < policy.per_attempt_deadline {
-                break 'passes;
-            }
-            issued_one = true;
-
-            #[cfg(feature = "tracing")]
-            tracing::debug!(
-                endpoint = %endpoint,
-                key,
-                count,
-                failed_attempts,
-                pass,
-                budget_ms = attempt_budget.as_millis() as u64,
-                "tsoracle-client: dispatching GetSeq to endpoint",
-            );
-
-            // Perform the (connect, get_seq) pair under the per-attempt budget.
-            // `sent` tracks whether the RPC was put on the wire: only set to
-            // `true` after a successful channel acquisition so that a
-            // connect-phase failure (which never touches the server) is treated
-            // as pre-commit-certain.
-            let pair = PairBudget::start(attempt_budget);
-
-            let (mut client, cell) = match tokio::time::timeout(
-                attempt_budget,
-                pool.client_with_cell(&endpoint),
-            )
-            .await
-            {
-                Ok(Ok(leased)) => leased,
-                Ok(Err(err)) => {
-                    // Connect failed before any bytes were sent — pre-commit-certain.
-                    let do_backoff = should_backoff(&err);
-                    last_err = Some(err);
-                    failed_attempts = failed_attempts.saturating_add(1);
-                    // Backoff on transport failures (Unavailable from connect).
-                    if do_backoff {
-                        let backoff = jittered_backoff(policy.base_backoff, failed_attempts - 1);
-                        let sleep_for = budget.clamp_backoff(backoff);
-                        if sleep_for > Duration::ZERO {
-                            tokio::time::sleep(sleep_for).await;
-                        }
-                    }
-                    continue;
-                }
-                Err(_) => {
-                    // Connect timed out — pre-commit-certain (no bytes sent).
-                    let err = ClientError::Rpc(tonic::Status::deadline_exceeded(format!(
-                        "connect exceeded per_attempt_deadline of {attempt_budget:?}"
-                    )));
-                    last_err = Some(err);
-                    failed_attempts = failed_attempts.saturating_add(1);
-                    continue;
-                }
-            };
-
-            // Channel acquired: from this point a commit may occur on the
-            // server. Any transport-class failure from here on is ambiguous.
-            let rpc_budget = pair.remaining();
-            let rpc = client.get_seq(tsoracle_proto::v1::GetSeqRequest {
-                key: key.to_string(),
-                count,
-            });
-
-            let outcome = match tokio::time::timeout(rpc_budget, rpc).await {
-                Ok(Ok(response)) => {
-                    let inner = response.into_inner();
-                    // Validate the payload before trusting it. A success means the
-                    // server committed an advance, so a response that does not
-                    // describe the block we asked for is a protocol violation we
-                    // cannot resolve into a safe block: surface SeqUncertain (a
-                    // commit occurred; the caller must reconcile) rather than hand
-                    // back a malformed block or silently retry into a double-spend.
-                    // Mirrors the None-epoch protocol-violation handling below.
-                    if inner.key != key || inner.count != count {
-                        return Err(ClientError::SeqUncertain);
-                    }
-                    // Decode the epoch from the nested EpochWire. A None epoch on
-                    // a success response is a protocol violation → SeqUncertain.
-                    let epoch = match inner.epoch {
-                        Some(ew) => tsoracle_core::Epoch::from_wire(ew.hi, ew.lo).0,
-                        None => {
-                            // Protocol violation: server returned success with no epoch.
-                            return Err(ClientError::SeqUncertain);
-                        }
-                    };
-                    // Seat the confirmed leader.
-                    pool.record_success(&endpoint, epoch);
-                    return Ok(SeqBlock {
-                        start: inner.start,
-                        count: inner.count,
-                        epoch,
-                    });
-                }
-                Ok(Err(status)) if status.code() == tonic::Code::FailedPrecondition => {
-                    use crate::attempt::{AttemptOutcome as AO, HintUnusableReason};
-                    use crate::channel_pool::{LeaderHintLookup, decode_leader_hint};
-                    // A bare FailedPrecondition carrying NO leader-hint trailer is
-                    // a definitive server rejection — e.g. SeqOverflow — NOT a
-                    // NOT_LEADER redirect. Surface it via classify_seq_status
-                    // (definitive Err, preserving the server's message) instead of
-                    // misreading it as "no leader yet" and riding out the deadline.
-                    // (Unlike the timestamp path, get_seq has a bare-FailedPrecondition
-                    // case, so the trailer presence must be checked explicitly.)
-                    if matches!(decode_leader_hint(&status), LeaderHintLookup::Absent) {
-                        classify_seq_status(status, false)
-                    } else {
-                        // NOT_LEADER (hint trailer present, possibly malformed):
-                        // classify via the shared helper. Pre-commit-certain — the
-                        // server rejected before any durable advance. Keep the channel.
-                        match classify_not_leader_hint(pool, &endpoint, status) {
-                            AO::LeaderHint {
-                                endpoint: hinted,
-                                epoch,
-                            } => SeqAttemptOutcome::LeaderHint {
-                                endpoint: hinted,
-                                epoch,
-                            },
-                            // An election-in-progress signal: either a peer whose hint
-                            // names no leader (`NoLeaderYet`) or a lagging peer
-                            // pointing at an older-epoch leader (`StaleEpoch`). Both
-                            // are pre-commit-certain — the server rejected before any
-                            // durable advance — so ride out (no budget charge) rather
-                            // than surfacing a hard error. The bare-FailedPrecondition
-                            // pre-check above routes an absent trailer to the
-                            // definitive branch, so that case does not reach here.
-                            AO::NoLeaderYet(status) => {
-                                saw_election_signal = true;
-                                election_signal = Some(status.clone());
-                                last_err = Some(ClientError::Rpc(status));
-                                continue;
-                            }
-                            AO::HintUnusable {
-                                status,
-                                reason: HintUnusableReason::StaleEpoch,
-                            } => {
-                                #[cfg(feature = "metrics")]
-                                metrics::counter!("tsoracle.client.leader_hint.stale.total")
-                                    .increment(1);
-                                saw_election_signal = true;
-                                election_signal = Some(status.clone());
-                                last_err = Some(ClientError::Rpc(status));
-                                continue;
-                            }
-                            AO::HintUnusable {
-                                status,
-                                reason: HintUnusableReason::Rejected,
-                            } => SeqAttemptOutcome::Err(ClientError::Rpc(status)),
-                            AO::Ok { .. } | AO::Err(_) => {
-                                unreachable!(
-                                    "classify_not_leader_hint on FailedPrecondition \
-                                     cannot produce Ok/Err"
-                                )
-                            }
-                        }
-                    }
-                }
-                Ok(Err(status)) => {
-                    // Post-connect RPC failure: the request reached the wire (the
-                    // server returned a status), so this is always post-send.
-                    // Transport-class failures additionally evict the now-suspect
-                    // channel, but that does not change the fact that the outcome
-                    // is post-send. classify_seq_status is fail-uncertain by default
-                    // and keeps only provably-pre-commit codes definitive, so a
-                    // post-send INTERNAL (the advance may already be committed)
-                    // surfaces as Uncertain rather than a retry-safe error — no
-                    // silent double-spend.
-                    if is_transport_failure(&ClientError::Rpc(status.clone())) {
-                        pool.evict_if_current(&endpoint, &cell);
-                    }
-                    classify_seq_status(status, true)
-                }
-                Err(_) => {
-                    // RPC timed out post-connect — ambiguous.
-                    pool.evict_if_current(&endpoint, &cell);
-                    SeqAttemptOutcome::Uncertain
-                }
-            };
-
-            match outcome {
-                SeqAttemptOutcome::Uncertain => {
-                    // Ambiguous post-send failure: surface immediately, never retry.
-                    return Err(ClientError::SeqUncertain);
-                }
-                SeqAttemptOutcome::LeaderHint {
-                    endpoint: hinted,
-                    epoch: _hint_epoch,
-                } => {
-                    // Absolute total-redirect cap.
-                    if total_redirects >= MAX_TOTAL_LEADER_REDIRECTS {
-                        #[cfg(feature = "metrics")]
-                        metrics::counter!("tsoracle.client.leader_redirect_total_cap.total")
-                            .increment(1);
-                        last_err = Some(ClientError::Rpc(tonic::Status::failed_precondition(
-                            format!(
-                                "absolute leader-hint redirect cap ({MAX_TOTAL_LEADER_REDIRECTS}) \
-                                 reached across passes before finding the live leader"
-                            ),
-                        )));
-                        break 'passes;
-                    }
-                    if redirects >= MAX_LEADER_REDIRECTS {
-                        #[cfg(feature = "metrics")]
-                        metrics::counter!("tsoracle.client.leader_redirect_cap.total").increment(1);
-                        let status = tonic::Status::failed_precondition(format!(
-                            "leader-hint redirect cap ({MAX_LEADER_REDIRECTS}) reached \
-                             before finding the live leader"
-                        ));
-                        election_signal = Some(status.clone());
-                        last_err = Some(ClientError::Rpc(status));
-                        saw_election_signal = true;
-                        break;
-                    }
-                    redirects += 1;
-                    total_redirects = total_redirects.saturating_add(1);
-                    #[cfg(feature = "metrics")]
-                    metrics::counter!("tsoracle.client.leader_pivots.total").increment(1);
-                    worklist.redirect_to(hinted);
-                    continue;
-                }
-                SeqAttemptOutcome::Err(err) => {
-                    let should_sleep = should_backoff(&err);
-                    last_err = Some(err);
-                    failed_attempts = failed_attempts.saturating_add(1);
-                    if should_sleep {
-                        let backoff = jittered_backoff(policy.base_backoff, failed_attempts - 1);
-                        let sleep_for = budget.clamp_backoff(backoff);
-                        if sleep_for > Duration::ZERO {
-                            tokio::time::sleep(sleep_for).await;
-                        }
-                    }
-                    continue;
-                }
-            }
-        }
-
-        // End of pass.
-        if saw_election_signal && budget.next_attempt().is_some() {
-            let backoff = jittered_backoff(policy.base_backoff, pass);
-            let sleep_for = budget.clamp_backoff(backoff);
-            if sleep_for > Duration::ZERO {
-                tokio::time::sleep(sleep_for).await;
-            }
-            pass = pass.saturating_add(1);
-            continue;
-        }
-        break;
-    }
-    Err(surface_error(election_signal, last_err))
-}
-
-/// Issue one `GetSeqBatch(entries)` with the dense retry policy.
-///
-/// Structurally identical to [`issue_seq_rpc`] — per-attempt budget, overall
-/// deadline, redirect bounds, squeezed-budget guard, election ride-out — but
-/// dispatches `GetSeqBatch` and validates the *whole batch* on success.
-///
-/// **Non-idempotent (whole batch):** on any ambiguous post-send failure the
-/// function returns [`ClientError::SeqUncertain`] immediately and does NOT retry.
-/// The server contract is all-or-nothing (one atomic apply for the entire batch),
-/// so `SeqUncertain` means the batch may or may not have committed; the caller
-/// must reconcile before re-issuing. There is never a partial mix to untangle.
-///
-/// A malformed success response (wrong grants length, mismatched key or count,
-/// missing epoch) is likewise treated as a protocol violation and surfaces
-/// `SeqUncertain` — a commit occurred, the block descriptions are untrustworthy.
-pub(crate) async fn issue_seq_batch_rpc(
-    pool: &ChannelPool,
-    entries: &[(&str, u32)],
-) -> Result<Vec<SeqBlock>, ClientError> {
-    let policy = pool.retry_policy().clone();
-    let budget = Budget::start(&policy);
-    let mut last_err: Option<ClientError> = None;
-    let mut election_signal: Option<tonic::Status> = None;
-    let mut failed_attempts: u32 = 0;
-    let mut total_redirects: u32 = 0;
-    let mut attempt_cap: usize = 0;
-    let mut pass: u32 = 0;
-    let mut issued_one = false;
-
-    'passes: loop {
-        let initial_endpoints = pool.iter_round_robin();
-        if pass == 0 {
-            attempt_cap = policy.max_attempts.max(initial_endpoints.len());
-        }
-        let mut worklist = Worklist::new(initial_endpoints);
-        let mut redirects: u32 = 0;
-        let mut saw_election_signal = false;
-
-        while let Some(endpoint) = worklist.next() {
-            if failed_attempts as usize >= attempt_cap {
-                break;
-            }
-            let Some(attempt_budget) = budget.next_attempt() else {
-                break;
-            };
-            // Non-idempotent ride-out guard: once at least one attempt has been
-            // issued, refuse to issue a sub-viable attempt whose budget the
-            // overall deadline has squeezed below a full per-attempt window.
-            if issued_one && attempt_budget < policy.per_attempt_deadline {
-                break 'passes;
-            }
-            issued_one = true;
-
-            #[cfg(feature = "tracing")]
-            tracing::debug!(
-                endpoint = %endpoint,
-                keys = entries.len(),
-                failed_attempts,
-                pass,
-                budget_ms = attempt_budget.as_millis() as u64,
-                "tsoracle-client: dispatching GetSeqBatch to endpoint",
-            );
-
-            let pair = PairBudget::start(attempt_budget);
-
-            let (mut client, cell) = match tokio::time::timeout(
-                attempt_budget,
-                pool.client_with_cell(&endpoint),
-            )
-            .await
-            {
-                Ok(Ok(leased)) => leased,
-                Ok(Err(err)) => {
-                    // Connect failed before any bytes were sent — pre-commit-certain.
-                    let do_backoff = should_backoff(&err);
-                    last_err = Some(err);
-                    failed_attempts = failed_attempts.saturating_add(1);
-                    if do_backoff {
-                        let backoff = jittered_backoff(policy.base_backoff, failed_attempts - 1);
-                        let sleep_for = budget.clamp_backoff(backoff);
-                        if sleep_for > Duration::ZERO {
-                            tokio::time::sleep(sleep_for).await;
-                        }
-                    }
-                    continue;
-                }
-                Err(_) => {
-                    // Connect timed out — pre-commit-certain (no bytes sent).
-                    let err = ClientError::Rpc(tonic::Status::deadline_exceeded(format!(
-                        "connect exceeded per_attempt_deadline of {attempt_budget:?}"
-                    )));
-                    last_err = Some(err);
-                    failed_attempts = failed_attempts.saturating_add(1);
-                    continue;
-                }
-            };
-
-            // Channel acquired: from this point a commit may occur on the
-            // server. Any transport-class failure from here on is ambiguous.
-            let rpc_budget = pair.remaining();
-            let request_entries: Vec<tsoracle_proto::v1::SeqRequestEntry> = entries
-                .iter()
-                .map(|(key, count)| tsoracle_proto::v1::SeqRequestEntry {
-                    key: key.to_string(),
-                    count: *count,
-                })
-                .collect();
-            let rpc = client.get_seq_batch(tsoracle_proto::v1::GetSeqBatchRequest {
-                entries: request_entries,
-            });
-
-            let outcome = match tokio::time::timeout(rpc_budget, rpc).await {
-                Ok(Ok(response)) => {
-                    let inner = response.into_inner();
-                    // Validate the WHOLE batch before trusting it. Positional
-                    // mapping makes a malformed response silently wrong, so any
-                    // shape mismatch is a protocol violation we cannot resolve
-                    // into safe blocks: surface SeqUncertain (a commit may have
-                    // occurred; the caller reconciles) rather than return
-                    // mis-mapped blocks or silently retry into a double-spend.
-                    if inner.grants.len() != entries.len() {
-                        return Err(ClientError::SeqUncertain);
-                    }
-                    let epoch = match inner.epoch {
-                        Some(ew) => tsoracle_core::Epoch::from_wire(ew.hi, ew.lo).0,
-                        None => return Err(ClientError::SeqUncertain),
-                    };
-                    let mut blocks = Vec::with_capacity(inner.grants.len());
-                    for ((req_key, req_count), grant) in entries.iter().zip(inner.grants.iter()) {
-                        if grant.key != *req_key || grant.count != *req_count {
-                            return Err(ClientError::SeqUncertain);
-                        }
-                        blocks.push(SeqBlock {
-                            start: grant.start,
-                            count: grant.count,
-                            epoch,
-                        });
-                    }
-                    pool.record_success(&endpoint, epoch);
-                    return Ok(blocks);
-                }
-                Ok(Err(status)) if status.code() == tonic::Code::FailedPrecondition => {
-                    use crate::attempt::{AttemptOutcome as AO, HintUnusableReason};
-                    use crate::channel_pool::{LeaderHintLookup, decode_leader_hint};
-                    if matches!(decode_leader_hint(&status), LeaderHintLookup::Absent) {
-                        classify_seq_status(status, false)
-                    } else {
-                        match classify_not_leader_hint(pool, &endpoint, status) {
-                            AO::LeaderHint {
-                                endpoint: hinted,
-                                epoch,
-                            } => SeqAttemptOutcome::LeaderHint {
-                                endpoint: hinted,
-                                epoch,
-                            },
-                            AO::NoLeaderYet(status) => {
-                                saw_election_signal = true;
-                                election_signal = Some(status.clone());
-                                last_err = Some(ClientError::Rpc(status));
-                                continue;
-                            }
-                            AO::HintUnusable {
-                                status,
-                                reason: HintUnusableReason::StaleEpoch,
-                            } => {
-                                #[cfg(feature = "metrics")]
-                                metrics::counter!("tsoracle.client.leader_hint.stale.total")
-                                    .increment(1);
-                                saw_election_signal = true;
-                                election_signal = Some(status.clone());
-                                last_err = Some(ClientError::Rpc(status));
-                                continue;
-                            }
-                            AO::HintUnusable {
-                                status,
-                                reason: HintUnusableReason::Rejected,
-                            } => SeqAttemptOutcome::Err(ClientError::Rpc(status)),
-                            AO::Ok { .. } | AO::Err(_) => {
-                                unreachable!(
-                                    "classify_not_leader_hint on FailedPrecondition \
-                                     cannot produce Ok/Err"
-                                )
-                            }
-                        }
-                    }
-                }
-                Ok(Err(status)) => {
-                    // Post-connect RPC failure — always post-send.
-                    if is_transport_failure(&ClientError::Rpc(status.clone())) {
-                        pool.evict_if_current(&endpoint, &cell);
-                    }
-                    classify_seq_status(status, true)
-                }
-                Err(_) => {
-                    // RPC timed out post-connect — ambiguous.
-                    pool.evict_if_current(&endpoint, &cell);
-                    SeqAttemptOutcome::Uncertain
-                }
-            };
-
-            match outcome {
-                SeqAttemptOutcome::Uncertain => {
-                    // Ambiguous post-send failure: surface immediately, never retry.
-                    return Err(ClientError::SeqUncertain);
-                }
-                SeqAttemptOutcome::LeaderHint {
-                    endpoint: hinted,
-                    epoch: _hint_epoch,
-                } => {
-                    // Absolute total-redirect cap.
-                    if total_redirects >= MAX_TOTAL_LEADER_REDIRECTS {
-                        #[cfg(feature = "metrics")]
-                        metrics::counter!("tsoracle.client.leader_redirect_total_cap.total")
-                            .increment(1);
-                        last_err = Some(ClientError::Rpc(tonic::Status::failed_precondition(
-                            format!(
-                                "absolute leader-hint redirect cap ({MAX_TOTAL_LEADER_REDIRECTS}) \
-                                 reached across passes before finding the live leader"
-                            ),
-                        )));
-                        break 'passes;
-                    }
-                    if redirects >= MAX_LEADER_REDIRECTS {
-                        #[cfg(feature = "metrics")]
-                        metrics::counter!("tsoracle.client.leader_redirect_cap.total").increment(1);
-                        let status = tonic::Status::failed_precondition(format!(
-                            "leader-hint redirect cap ({MAX_LEADER_REDIRECTS}) reached \
-                             before finding the live leader"
-                        ));
-                        election_signal = Some(status.clone());
-                        last_err = Some(ClientError::Rpc(status));
-                        saw_election_signal = true;
-                        break;
-                    }
-                    redirects += 1;
-                    total_redirects = total_redirects.saturating_add(1);
-                    #[cfg(feature = "metrics")]
-                    metrics::counter!("tsoracle.client.leader_pivots.total").increment(1);
-                    worklist.redirect_to(hinted);
-                    continue;
-                }
-                SeqAttemptOutcome::Err(err) => {
-                    let should_sleep = should_backoff(&err);
-                    last_err = Some(err);
-                    failed_attempts = failed_attempts.saturating_add(1);
-                    if should_sleep {
-                        let backoff = jittered_backoff(policy.base_backoff, failed_attempts - 1);
-                        let sleep_for = budget.clamp_backoff(backoff);
-                        if sleep_for > Duration::ZERO {
-                            tokio::time::sleep(sleep_for).await;
-                        }
-                    }
-                    continue;
-                }
-            }
-        }
-
-        // End of pass.
-        if saw_election_signal && budget.next_attempt().is_some() {
-            let backoff = jittered_backoff(policy.base_backoff, pass);
-            let sleep_for = budget.clamp_backoff(backoff);
-            if sleep_for > Duration::ZERO {
-                tokio::time::sleep(sleep_for).await;
-            }
-            pass = pass.saturating_add(1);
-            continue;
-        }
-        break;
-    }
-    Err(surface_error(election_signal, last_err))
 }
 
 #[cfg(test)]
@@ -1001,6 +431,12 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::time::Instant;
+
+    /// [`super::issue_rpc`] for a caller that arrives now.
+    async fn issue_rpc(pool: &ChannelPool, count: u32) -> Result<TimestampRange, ClientError> {
+        let deadline = Instant::now() + pool.retry_policy().overall_deadline;
+        super::issue_rpc(pool, count, deadline).await
+    }
 
     /// The bug behind the flaky `exhausted_ride_out_surfaces_not_leader`
     /// integration test, pinned deterministically at the decision point with
@@ -1014,6 +450,7 @@ mod tests {
     fn sticky_election_signal_outranks_a_transport_straggler() {
         let election = tonic::Status::failed_precondition("no leader yet");
         let timeout = ClientError::Rpc(tonic::Status::deadline_exceeded("rpc budget exhausted"));
+        let timeout = LastError::OutOfReach(timeout);
 
         let surfaced = surface_error(Some(election), Some(timeout));
         match surfaced {
@@ -1035,6 +472,7 @@ mod tests {
     fn deterministic_rejection_outranks_a_stale_election_signal() {
         let election = tonic::Status::failed_precondition("no leader yet");
         let rejection = ClientError::Rpc(tonic::Status::internal("malformed leader hint"));
+        let rejection = LastError::Definite(rejection);
 
         let surfaced = surface_error(Some(election), Some(rejection));
         match surfaced {
@@ -1053,6 +491,7 @@ mod tests {
     #[test]
     fn no_election_signal_falls_back_to_last_err_then_no_reachable_endpoints() {
         let timeout = ClientError::Rpc(tonic::Status::deadline_exceeded("budget exhausted"));
+        let timeout = LastError::OutOfReach(timeout);
         match surface_error(None, Some(timeout)) {
             ClientError::Rpc(status) => {
                 assert_eq!(status.code(), tonic::Code::DeadlineExceeded)
@@ -1199,7 +638,7 @@ mod tests {
     }
 
     /// A NOT_LEADER answer that carries no actionable hint (here: no trailer
-    /// at all → `AttemptOutcome::NoLeaderYet`) must leave the cached leader
+    /// at all → `NotLeader::NoLeaderYet`) must leave the cached leader
     /// in place. The cached leader is not evidence-wrong just because the
     /// contacted peer could not redirect us; clearing it stampedes every
     /// coalesced caller back onto a cold worklist on each NOT_LEADER flap.
@@ -1210,7 +649,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hint_rejected_preserves_cached_leader() {
         // A follower that answers NOT_LEADER with no hint trailer →
-        // LeaderHintLookup::Absent → AttemptOutcome::NoLeaderYet in the loop.
+        // LeaderHintLookup::Absent → NotLeader::NoLeaderYet in the loop.
         let addr = crate::test_support::FakeTso::new()
             .on_get_ts(|_req| async { Err(tonic::Status::failed_precondition("not leader")) })
             .spawn()
@@ -1272,7 +711,7 @@ mod tests {
     async fn stale_leader_hint_surfaces_failed_precondition_not_no_reachable_endpoints() {
         // NOT_LEADER with a well-formed hint at epoch 5 — strictly behind the
         // epoch-10 leader the client has cached, so the epoch-monotone gate drops
-        // it: AttemptOutcome::HintUnusable { reason: StaleEpoch }.
+        // it: NotLeader::HintUnusable { reason: StaleEpoch }.
         let addr = crate::test_support::FakeTso::new()
             .on_get_ts(|_req| async {
                 Err(make_status_with_hint(tsoracle_proto::v1::LeaderHint {
@@ -1331,7 +770,7 @@ mod tests {
     /// Issue #340: a legitimate leader-hint redirect chain longer than
     /// `max_attempts` must still reach the live leader. Redirects are
     /// "known progress, not a failure to throttle" — only failed attempts
-    /// (`AttemptOutcome::Err`) consume the `max_attempts` budget. Here the
+    /// (`NotServed::NoAnswer`) consume the `max_attempts` budget. Here the
     /// peer redirects three times (more than `max_attempts = 2`) before a
     /// fourth dial answers with a timestamp; the loop must follow the whole
     /// chain and return the timestamp rather than surfacing a hint status.
@@ -1728,6 +1167,109 @@ mod tests {
             calls.load(Ordering::SeqCst) > NO_LEADER_REPLIES,
             "the loop must re-poll through every no-leader reply to the serving call",
         );
+    }
+
+    /// Refusals of a server that knows no leader: with an empty hint, and with a
+    /// hint that has only an epoch. Released servers send both.
+    fn refusals_without_a_leader() -> [tonic::Status; 2] {
+        [None, Some(tsoracle_proto::v1::EpochWire { hi: 0, lo: 7 })].map(|leader_epoch| {
+            make_status_with_hint(tsoracle_proto::v1::LeaderHint {
+                leader_endpoint: None,
+                leader_epoch,
+            })
+        })
+    }
+
+    /// Serve `answer` after `refusals`, one reply for each call.
+    fn answer_after<T: Clone + Send + Sync + 'static>(
+        refusals: Vec<tonic::Status>,
+        answer: T,
+    ) -> impl Fn() -> Result<T, tonic::Status> + Send + Sync + 'static {
+        let calls = AtomicUsize::new(0);
+        move || match refusals.get(calls.fetch_add(1, Ordering::SeqCst)) {
+            Some(refusal) => Err(refusal.clone()),
+            None => Ok(answer.clone()),
+        }
+    }
+
+    fn one_timestamp() -> tsoracle_proto::v1::GetTsResponse {
+        tsoracle_proto::v1::GetTsResponse {
+            physical_ms: 1,
+            logical_start: 0,
+            count: 1,
+            epoch_hi: 0,
+            epoch_lo: 8,
+        }
+    }
+
+    fn election_policy() -> RetryPolicy {
+        RetryPolicy {
+            base_backoff: Duration::from_millis(5),
+            ..RetryPolicy::default()
+        }
+    }
+
+    /// A trailer without an endpoint is "no leader yet", as no trailer is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rides_out_hints_without_an_endpoint() {
+        let reply = answer_after(refusals_without_a_leader().to_vec(), one_timestamp());
+        let addr = crate::test_support::FakeTso::new()
+            .on_get_ts(move |_req| std::future::ready(reply()))
+            .spawn()
+            .await;
+        let pool = ChannelPool::new(
+            vec![format!("http://{addr}")],
+            None,
+            false,
+            election_policy(),
+        );
+        issue_rpc(&pool, 1)
+            .await
+            .expect("the client must wait for the leader");
+    }
+
+    /// The leader is gone, and its follower still names it for longer than
+    /// `max_attempts` passes. The follower is alive and reports a leader that
+    /// does not serve, so the client waits until the follower names a new one.
+    /// The client knows both endpoints, or only the one of the follower.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rides_out_a_follower_that_names_a_dead_leader() {
+        const DEAD: &str = "http://127.0.0.1:1";
+        let policy = election_policy();
+        let hint = |endpoint: String, lo| {
+            make_status_with_hint(tsoracle_proto::v1::LeaderHint {
+                leader_endpoint: Some(endpoint),
+                leader_epoch: Some(tsoracle_proto::v1::EpochWire { hi: 0, lo }),
+            })
+        };
+        let new_leader = crate::test_support::FakeTso::new()
+            .on_get_ts(|_req| async { Ok(one_timestamp()) })
+            .spawn()
+            .await;
+        for knows_the_leader in [true, false] {
+            let mut refusals = vec![hint(DEAD.into(), 7); policy.max_attempts + 2];
+            refusals.push(hint(format!("http://{new_leader}"), 8));
+            let reply = answer_after(refusals, one_timestamp());
+            let follower = crate::test_support::FakeTso::new()
+                .on_get_ts(move |_req| std::future::ready(reply()))
+                .spawn()
+                .await;
+            let mut endpoints = vec![format!("http://{follower}")];
+            if knows_the_leader {
+                endpoints.push(DEAD.into());
+            }
+            let pool = ChannelPool::new(endpoints, None, false, policy.clone());
+            pool.record_success(DEAD, 7);
+
+            issue_rpc(&pool, 1)
+                .await
+                .expect("the client must wait for the new leader");
+            assert_eq!(
+                pool.cached_leader(),
+                Some(format!("http://{new_leader}")),
+                "the answer must come from the new leader",
+            );
+        }
     }
 
     /// A dead pool (all connections refused → transport Err, never a server
@@ -2136,56 +1678,33 @@ mod tests {
         );
     }
 
-    /// A NOT_LEADER whose hint names no endpoint is the answer of a server that
-    /// does not lead and knows no leader. The server rejected the request before
-    /// any durable advance, so `issue_seq_rpc` waits for the leader and asks
-    /// again instead of ending the call.
+    /// A NOT_LEADER whose hint names no endpoint is "no leader yet" on the dense
+    /// path too. The trailer proves that the server refused before any durable
+    /// advance, so the client waits and asks again. A refusal without a trailer
+    /// stays definitive.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn seq_waits_while_the_hint_names_no_leader() {
-        const NO_LEADER_REPLIES: usize = 4;
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let server_calls = calls.clone();
+    async fn seq_rides_out_hints_without_an_endpoint() {
+        let block = tsoracle_proto::v1::GetSeqResponse {
+            key: "orders".into(),
+            start: 100,
+            count: 1,
+            epoch: Some(tsoracle_proto::v1::EpochWire { hi: 0, lo: 8 }),
+        };
+        let reply = answer_after(refusals_without_a_leader().to_vec(), block);
         let addr = crate::test_support::FakeTso::new()
-            .on_get_seq(move |req| {
-                let calls = server_calls.clone();
-                async move {
-                    if calls.fetch_add(1, Ordering::SeqCst) < NO_LEADER_REPLIES {
-                        return Err(make_status_with_hint(tsoracle_proto::v1::LeaderHint {
-                            leader_endpoint: None,
-                            leader_epoch: None,
-                        }));
-                    }
-                    let (hi, lo) = tsoracle_core::Epoch(9).to_wire();
-                    Ok(tsoracle_proto::v1::GetSeqResponse {
-                        key: req.key,
-                        start: 100,
-                        count: req.count,
-                        epoch: Some(tsoracle_proto::v1::EpochWire { hi, lo }),
-                    })
-                }
-            })
+            .on_get_seq(move |_req| std::future::ready(reply()))
             .spawn()
             .await;
-
-        let policy = RetryPolicy {
-            max_attempts: 2,
-            per_attempt_deadline: Duration::from_secs(2),
-            overall_deadline: Duration::from_secs(10),
-            base_backoff: Duration::from_millis(1),
-            leader_ttl: Duration::from_secs(30),
-        };
-        let pool = ChannelPool::new(vec![format!("http://{addr}")], None, false, policy);
-
+        let pool = ChannelPool::new(
+            vec![format!("http://{addr}")],
+            None,
+            false,
+            election_policy(),
+        );
         let block = issue_seq_rpc(&pool, "orders", 1)
             .await
-            .expect("the call must wait for the leader");
+            .expect("the client must wait for the leader");
         assert_eq!(block.start, 100);
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            NO_LEADER_REPLIES + 1,
-            "the call must ask again after each answer that names no leader, and stop at the block",
-        );
     }
 
     /// A malformed hint is a fault of the peer and not an election: `issue_seq_rpc` ends the call
@@ -2219,6 +1738,57 @@ mod tests {
             1,
             "a malformed hint is not an election signal, so the call must not ask again",
         );
+    }
+
+    /// Dense-path analogue of `rides_out_a_follower_that_names_a_dead_leader`. A
+    /// refused connection sent nothing, so the wait cannot spend a block twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn seq_rides_out_a_follower_that_names_a_dead_leader() {
+        const DEAD: &str = "http://127.0.0.1:1";
+        let policy = election_policy();
+        let refusal = make_status_with_hint(tsoracle_proto::v1::LeaderHint {
+            leader_endpoint: Some(DEAD.into()),
+            leader_epoch: Some(tsoracle_proto::v1::EpochWire { hi: 0, lo: 7 }),
+        });
+        let refusals = vec![refusal; policy.max_attempts + 2];
+        let epoch = Some(tsoracle_proto::v1::EpochWire { hi: 0, lo: 8 });
+        let one = tsoracle_proto::v1::GetSeqResponse {
+            key: "orders".into(),
+            start: 100,
+            count: 1,
+            epoch,
+        };
+        let batch = tsoracle_proto::v1::GetSeqBatchResponse {
+            grants: vec![tsoracle_proto::v1::SeqGrantEntry {
+                key: "orders".into(),
+                start: 100,
+                count: 1,
+            }],
+            epoch,
+        };
+        for knows_the_leader in [true, false] {
+            let one = answer_after(refusals.clone(), one.clone());
+            let batch = answer_after(refusals.clone(), batch.clone());
+            // The follower itself wins the election.
+            let follower = crate::test_support::FakeTso::new()
+                .on_get_seq(move |_req| std::future::ready(one()))
+                .on_get_seq_batch(move |_req| std::future::ready(batch()))
+                .spawn()
+                .await;
+            let mut endpoints = vec![format!("http://{follower}")];
+            if knows_the_leader {
+                endpoints.push(DEAD.into());
+            }
+            let pool = ChannelPool::new(endpoints, None, false, policy.clone());
+            let block = issue_seq_rpc(&pool, "orders", 1)
+                .await
+                .expect("the client must wait for the new leader");
+            assert_eq!(block.start, 100);
+            let blocks = issue_seq_batch_rpc(&pool, &[("orders", 1)])
+                .await
+                .expect("the client must wait for the new leader");
+            assert_eq!(blocks[0].start, 100);
+        }
     }
 
     /// A pool whose endpoints all refuse to connect exercises issue_seq_rpc's
@@ -2583,47 +2153,32 @@ mod tests {
         );
     }
 
-    /// Batch analogue of `seq_waits_while_the_hint_names_no_leader`.
+    /// Batch analogue of `seq_rides_out_hints_without_an_endpoint`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn seq_batch_waits_while_the_hint_names_no_leader() {
-        const NO_LEADER_REPLIES: usize = 4;
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let server_calls = calls.clone();
+    async fn seq_batch_rides_out_hints_without_an_endpoint() {
+        let grants = tsoracle_proto::v1::GetSeqBatchResponse {
+            grants: vec![tsoracle_proto::v1::SeqGrantEntry {
+                key: "orders".into(),
+                start: 100,
+                count: 1,
+            }],
+            epoch: Some(tsoracle_proto::v1::EpochWire { hi: 0, lo: 8 }),
+        };
+        let reply = answer_after(refusals_without_a_leader().to_vec(), grants);
         let addr = crate::test_support::FakeTso::new()
-            .on_get_seq_batch(move |req| {
-                let calls = server_calls.clone();
-                async move {
-                    if calls.fetch_add(1, Ordering::SeqCst) < NO_LEADER_REPLIES {
-                        return Err(make_status_with_hint(tsoracle_proto::v1::LeaderHint {
-                            leader_endpoint: None,
-                            leader_epoch: None,
-                        }));
-                    }
-                    Ok(batch_ok_response(req))
-                }
-            })
+            .on_get_seq_batch(move |_req| std::future::ready(reply()))
             .spawn()
             .await;
-
-        let policy = RetryPolicy {
-            max_attempts: 2,
-            per_attempt_deadline: Duration::from_secs(2),
-            overall_deadline: Duration::from_secs(10),
-            base_backoff: Duration::from_millis(1),
-            leader_ttl: Duration::from_secs(30),
-        };
-        let pool = ChannelPool::new(vec![format!("http://{addr}")], None, false, policy);
-
-        let blocks = issue_seq_batch_rpc(&pool, &[("orders", 1), ("invoices", 2)])
-            .await
-            .expect("the call must wait for the leader");
-        assert_eq!(blocks.len(), 2);
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            NO_LEADER_REPLIES + 1,
-            "the call must ask again after each answer that names no leader, and stop at the block",
+        let pool = ChannelPool::new(
+            vec![format!("http://{addr}")],
+            None,
+            false,
+            election_policy(),
         );
+        let blocks = issue_seq_batch_rpc(&pool, &[("orders", 1)])
+            .await
+            .expect("the client must wait for the leader");
+        assert_eq!(blocks[0].start, 100);
     }
 
     /// Batch analogue of `seq_malformed_hint_fails_fast`.
@@ -2896,6 +2451,74 @@ mod tests {
                 "a squeezed batch ride-out attempt must not be issued and time out; \
                  expected the election FAILED_PRECONDITION, got {other:?}"
             ),
+        }
+    }
+
+    /// Two followers name two different lost leaders, and their hints have no
+    /// epoch, so nothing ranks them. Each hint replaces the cached leader that
+    /// just failed. The call still asks each endpoint one time in each pass, and
+    /// it ends at its deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn followers_with_different_lost_leaders_send_the_call_in_no_circle() {
+        let asked = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut followers = Vec::new();
+        for lost in ["lost:1", "lost:2"] {
+            let asked = asked.clone();
+            let addr = crate::test_support::FakeTso::new()
+                .on_get_ts(move |_req| {
+                    asked.lock().push(format!("follower of {lost}"));
+                    async move {
+                        Err(make_status_with_hint(tsoracle_proto::v1::LeaderHint {
+                            leader_endpoint: Some(lost.into()),
+                            leader_epoch: None,
+                        }))
+                    }
+                })
+                .spawn()
+                .await;
+            followers.push(format!("http://{addr}"));
+        }
+        let dialed = asked.clone();
+        let connector: Arc<crate::transport::ChannelConnector> = Arc::new(move |endpoint: &str| {
+            let channel = if endpoint.starts_with("lost") {
+                dialed.lock().push(endpoint.to_owned());
+                Err(ClientError::Connector("no such server".into()))
+            } else {
+                tonic::transport::Endpoint::from_shared(endpoint.to_owned())
+                    .map(|endpoint| endpoint.connect_lazy())
+                    .map_err(ClientError::from)
+            };
+            Box::pin(async move { channel })
+        });
+        let policy = RetryPolicy {
+            overall_deadline: Duration::from_secs(1),
+            ..RetryPolicy::default()
+        };
+        let pool = ChannelPool::new(followers, Some(connector), false, policy);
+        pool.record_success("lost:1", 7);
+
+        let started = Instant::now();
+        issue_rpc(&pool, 1).await.expect_err("no server leads");
+        assert!(started.elapsed() < Duration::from_millis(1_500));
+
+        let asked = asked.lock();
+        // The deadline can cut the last pass short.
+        let complete = asked.len() - asked.len() % 4;
+        let passes: Vec<_> = asked[..complete].chunks(4).collect();
+        assert!(passes.len() > 1, "the call must wait: {asked:?}");
+        for pass in passes {
+            let mut endpoints = pass.to_vec();
+            endpoints.sort_unstable();
+            assert_eq!(
+                endpoints,
+                [
+                    "follower of lost:1",
+                    "follower of lost:2",
+                    "lost:1",
+                    "lost:2"
+                ],
+                "{asked:?}"
+            );
         }
     }
 }

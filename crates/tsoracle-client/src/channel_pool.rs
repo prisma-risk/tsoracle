@@ -30,9 +30,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
 use tonic::transport::{Channel, Endpoint};
-use tsoracle_proto::v1::tso_service_client::TsoServiceClient;
 
 use crate::RetryPolicy;
+use crate::caller_deadline::LastRefusal;
 use crate::error::ClientError;
 use crate::transport::apply_endpoint_config;
 
@@ -64,11 +64,77 @@ const MAX_HINT_CHANNELS: usize = 8;
 /// before any successful GetTs has populated the epoch) can still seat a
 /// cache entry; once any source provides an epoch, monotone-forward
 /// comparisons take over.
+///
+/// # A cached leader that does not serve
+///
+/// The client asks its cached leader first, so it is often the first to know
+/// that this leader is lost: the endpoint gives no answer, or it answers that it
+/// does not lead ([`ChannelPool::distrust`]). The entry then stays, because its
+/// epoch still ranks the hints, but two rules change:
+///
+/// - Calls ask this endpoint last instead of first.
+/// - The entry no longer rejects a hint **without** an epoch that names another
+///   endpoint. Such a hint has no order. While a cached leader with a known
+///   epoch serves, it is the better source, and the hint can seat only a
+///   configured endpoint. After the leader failed, the hint is the best that the
+///   client has. A hint with an epoch below the cached one is still rejected: it
+///   names an older leader, also when the newer one is lost.
+///
+/// The endpoint gets its place back with the next success, or with a hint that
+/// names it at a higher epoch, because that is a new election. A peer that only
+/// repeats the name does not know about the loss.
+///
+/// Peers with different old hints can move the entry from one lost endpoint to
+/// the next. This has a bound: a pass over the endpoints asks each one at most
+/// one time ([`crate::worklist`]), and the growing waits, the redirect limits and
+/// the `overall_deadline` bound the passes ([`crate::retry`]).
 #[derive(Debug, Clone)]
 pub(crate) struct CachedLeader {
     pub endpoint: String,
     pub epoch: Option<u128>,
     pub last_used: Instant,
+    belief: Belief,
+}
+
+/// Whether the client believes that its cached leader serves.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Belief {
+    /// It does, by evidence of this moment: a success, or a hint of a peer.
+    Serves { since: Instant },
+    /// A later request to the endpoint failed.
+    Lost,
+}
+
+impl CachedLeader {
+    fn new(endpoint: &str, epoch: Option<u128>) -> Self {
+        let now = Instant::now();
+        CachedLeader {
+            endpoint: endpoint.to_string(),
+            epoch,
+            last_used: now,
+            belief: Belief::Serves { since: now },
+        }
+    }
+
+    /// Take a success of this endpoint, or a hint that names it. The epoch never
+    /// moves backward: a late, lower-epoch (or epoch-less) write keeps the
+    /// highest epoch the endpoint has been observed at.
+    fn confirm(&mut self, epoch: Option<u128>, source: SeatSource) {
+        let is_new_epoch = epoch > self.epoch;
+        self.epoch = self.epoch.max(epoch);
+        if source == SeatSource::Confirmed || is_new_epoch {
+            self.belief = Belief::Serves {
+                since: Instant::now(),
+            };
+        }
+        if self.belief != Belief::Lost {
+            self.last_used = Instant::now();
+        }
+    }
+
+    fn is_lost(&self) -> bool {
+        self.belief == Belief::Lost
+    }
 }
 
 /// Which writer is seating the leader cache. Both writers share one
@@ -91,23 +157,10 @@ pub(crate) enum SeatSource {
     Hinted,
 }
 
-/// Merge an incoming epoch into the cached one without ever moving backward:
-/// the `max` of two known epochs, and a known epoch is never downgraded to
-/// `None`. A `None` cached epoch is upgraded to any incoming `Some`. Used by
-/// the same-endpoint path, where a late, lower-epoch (or epoch-less) write
-/// must keep the highest epoch the endpoint has been observed at.
-fn merge_epoch_forward(cached: Option<u128>, incoming: Option<u128>) -> Option<u128> {
-    match (cached, incoming) {
-        (Some(cached), Some(incoming)) => Some(cached.max(incoming)),
-        (Some(cached), None) => Some(cached),
-        (None, incoming) => incoming,
-    }
-}
-
 /// One pooled channel slot: the lazily-dialed channel cell plus the instant it
 /// was last handed out. `last_used` drives the LRU eviction that bounds the
 /// number of non-configured (hint-derived) entries (issue #341); it is
-/// refreshed on every `client_with_cell` lookup — including cache hits — so the
+/// refreshed on every `channel_with_cell` lookup — including cache hits — so the
 /// endpoint dialed on every request (the active leader) stays most-recently-
 /// used and is never chosen as a victim.
 struct PooledChannel {
@@ -130,6 +183,7 @@ pub struct ChannelPool {
     /// configured endpoints are exempt. See [`Self::enforce_hint_cap`].
     channels: Mutex<HashMap<String, PooledChannel>>,
     leader: Mutex<Option<CachedLeader>>,
+    last_refusal: Arc<LastRefusal>,
     connector: Option<std::sync::Arc<crate::transport::ChannelConnector>>,
     /// Set by `ClientBuilder::tls_config`; cleared by `channel_connector`.
     /// Tells the retry loop to drop wire-supplied `http://` leader hints so
@@ -175,6 +229,7 @@ impl ChannelPool {
             configured: endpoints,
             channels: Mutex::new(HashMap::new()),
             leader: Mutex::new(None),
+            last_refusal: Arc::default(),
             connector,
             tls_required,
             retry_policy,
@@ -195,6 +250,12 @@ impl ChannelPool {
         &self.retry_policy
     }
 
+    /// The last status of a cluster without a leader, which the retry loop
+    /// records and the client driver reads.
+    pub(crate) fn last_refusal(&self) -> &Arc<LastRefusal> {
+        &self.last_refusal
+    }
+
     /// The currently-cached leader endpoint, or `None` if no leader has
     /// been observed yet or the cache has aged past `leader_ttl`. The
     /// TTL check is lazy: an expired entry is treated as absent on
@@ -212,11 +273,13 @@ impl ChannelPool {
     pub(crate) fn fresh_leader(&self) -> Option<CachedLeader> {
         let guard = self.leader.lock();
         match &*guard {
-            Some(cached) if cached.last_used.elapsed() < self.retry_policy.leader_ttl => {
-                Some(cached.clone())
-            }
+            Some(cached) if self.is_fresh(cached) => Some(cached.clone()),
             _ => None,
         }
+    }
+
+    fn is_fresh(&self, cached: &CachedLeader) -> bool {
+        cached.last_used.elapsed() < self.retry_policy.leader_ttl
     }
 
     /// Record a successful RPC against `endpoint` that observed the leader at
@@ -229,6 +292,26 @@ impl ChannelPool {
     /// fresh leader only when it proves it outranks it.
     pub(crate) fn record_success(&self, endpoint: &str, epoch: u128) {
         self.seat_leader(endpoint, Some(epoch), SeatSource::Confirmed);
+    }
+
+    /// Record that a request to `endpoint` failed, or that the endpoint answered
+    /// that it does not lead. If it is the cached leader, it loses its first
+    /// place, see [`CachedLeader`]. `asked_at` is the start of the request. A
+    /// request can fail long after its start, and in that time another call can
+    /// prove that the endpoint serves, so newer evidence wins.
+    pub(crate) fn distrust(&self, endpoint: &str, asked_at: Instant) {
+        if let Some(cached) = &mut *self.leader.lock()
+            && cached.endpoint == endpoint
+            && matches!(cached.belief, Belief::Serves { since } if since <= asked_at)
+        {
+            cached.belief = Belief::Lost;
+        }
+    }
+
+    /// Whether `endpoint` is the cached leader and does not serve.
+    pub(crate) fn distrusts(&self, endpoint: &str) -> bool {
+        self.fresh_leader()
+            .is_some_and(|cached| cached.endpoint == endpoint && cached.is_lost())
     }
 
     /// Apply the monotone-forward rule and, if it holds, seat `endpoint`/`epoch`
@@ -262,12 +345,15 @@ impl ChannelPool {
     ///   to `None`). The endpoint just re-proved itself (a success) or was
     ///   re-named as leader (a hint), so it keeps its slot regardless of the
     ///   observed epoch. Reviving an expired same-endpoint entry carries no
-    ///   flap risk, so this path ignores freshness.
+    ///   flap risk, so this path ignores freshness. For a lost leader, a hint
+    ///   without a higher epoch refreshes nothing, see [`CachedLeader`].
     /// - **Different endpoint, fresh entry:** a write may unseat a fresh leader
     ///   only when it can *prove* it outranks it.
     ///   - **Both epochs known:** accept iff the incoming epoch is `>=` the
     ///     cached one (the monotone-forward gate; rejects a strictly-stale
     ///     write — issue #333).
+    ///   - **Lost cached leader, one epoch unknown:** accept. Nothing ranks the
+    ///     two, and only the cached one is known not to serve.
     ///   - **Known cached epoch, epoch-less write:** no epoch to rank. A
     ///     `Hinted` write seats only when it names a *configured* endpoint —
     ///     one we would dial in round-robin anyway (issue #357); a `Confirmed`
@@ -283,16 +369,18 @@ impl ChannelPool {
         let mut guard = self.leader.lock();
         match &mut *guard {
             // Same endpoint: refresh and merge the epoch forward, regardless of
-            // freshness.
-            Some(cached) if cached.endpoint == endpoint => {
-                cached.epoch = merge_epoch_forward(cached.epoch, epoch);
-                cached.last_used = Instant::now();
+            // freshness. An expired lost leader is absent, so it starts again below.
+            Some(cached)
+                if cached.endpoint == endpoint && (!cached.is_lost() || self.is_fresh(cached)) =>
+            {
+                cached.confirm(epoch, source);
                 true
             }
             // Different endpoint while the entry is still fresh.
-            Some(cached) if cached.last_used.elapsed() < self.retry_policy.leader_ttl => {
+            Some(cached) if self.is_fresh(cached) => {
                 let accept = match (cached.epoch, epoch) {
                     (Some(cached_epoch), Some(incoming)) => incoming >= cached_epoch,
+                    _ if cached.is_lost() => true,
                     (Some(_), None) => match source {
                         SeatSource::Hinted => self.is_configured(endpoint),
                         SeatSource::Confirmed => false,
@@ -303,21 +391,13 @@ impl ChannelPool {
                     },
                 };
                 if accept {
-                    *guard = Some(CachedLeader {
-                        endpoint: endpoint.to_string(),
-                        epoch,
-                        last_used: Instant::now(),
-                    });
+                    *guard = Some(CachedLeader::new(endpoint, epoch));
                 }
                 accept
             }
             // Absent or expired: no floor.
             _ => {
-                *guard = Some(CachedLeader {
-                    endpoint: endpoint.to_string(),
-                    epoch,
-                    last_used: Instant::now(),
-                });
+                *guard = Some(CachedLeader::new(endpoint, epoch));
                 true
             }
         }
@@ -337,22 +417,22 @@ impl ChannelPool {
         self.hint_cap_sweeps.load(Ordering::Relaxed)
     }
 
-    /// Test-only convenience wrapper over [`Self::client_with_cell`] for the
+    /// Test-only convenience wrapper over [`Self::channel_with_cell`] for the
     /// callers that only need the client and not the cell handle. Production
-    /// code goes through `client_with_cell` so it can evict the exact channel
-    /// on a transport-class failure.
+    /// code goes through `channel_with_cell` so it can evict the exact channel
+    /// when no server took care of the request.
     #[cfg(test)]
     pub(crate) async fn client(
         &self,
         endpoint: &str,
-    ) -> Result<TsoServiceClient<Channel>, ClientError> {
-        self.client_with_cell(endpoint)
-            .await
-            .map(|(client, _cell)| client)
+    ) -> Result<tsoracle_proto::v1::tso_service_client::TsoServiceClient<Channel>, ClientError>
+    {
+        let (channel, _cell) = self.channel_with_cell(endpoint).await?;
+        Ok(tsoracle_proto::v1::tso_service_client::TsoServiceClient::new(channel))
     }
 
-    /// Returns a tonic client for `endpoint` plus the shared `OnceCell`
-    /// backing its channel, opening the channel on first use.
+    /// Returns the channel for `endpoint` plus the shared `OnceCell` backing it,
+    /// opening the channel on first use.
     ///
     /// Look up (or insert) the endpoint's shared `OnceCell` under the
     /// synchronous map lock, release the lock, then drive the dial through
@@ -374,10 +454,10 @@ impl ChannelPool {
     /// The returned cell handle lets the retry loop evict the *same* channel
     /// if a later RPC over it fails with a transport error (issue #239); see
     /// [`Self::evict_if_current`] and `crate::attempt::attempt`.
-    pub(crate) async fn client_with_cell(
+    pub(crate) async fn channel_with_cell(
         &self,
         endpoint: &str,
-    ) -> Result<(TsoServiceClient<Channel>, Arc<OnceCell<Channel>>), ClientError> {
+    ) -> Result<(Channel, Arc<OnceCell<Channel>>), ClientError> {
         let cell = {
             let mut guard = self.channels.lock();
             // A brand-new endpoint is the *only* event that can push the
@@ -459,12 +539,12 @@ impl ChannelPool {
             }
         };
 
-        Ok((TsoServiceClient::new(channel.clone()), cell))
+        Ok((channel.clone(), cell))
     }
 
     /// Remove `endpoint`'s cached channel cell, but only while the map still
     /// holds *this* cell. Used on two paths: a failed dial (the cell is still
-    /// uninitialized) and a transport-class RPC failure against an
+    /// uninitialized) and an RPC that no server took care of on an
     /// already-dialed channel (issue #239 — a pod-replaced endpoint whose
     /// cached channel and its background tonic reconnect task would otherwise
     /// be reused indefinitely, since a static `Endpoint` resolves its address
@@ -540,7 +620,8 @@ impl ChannelPool {
     }
 
     /// The retry loop's dial order: the fresh cached leader first (if any),
-    /// then the configured endpoints in genuine round-robin order.
+    /// then the configured endpoints in genuine round-robin order. A cached
+    /// leader that does not serve goes last, see [`CachedLeader`].
     ///
     /// Each call advances a per-pool cursor and starts the configured tail at
     /// `cursor % configured.len()`, so successive cold-cache worklists from
@@ -551,24 +632,24 @@ impl ChannelPool {
     /// fresh, is still dialed first and is removed from the rotated tail so it
     /// is not dialed twice.
     pub fn iter_round_robin(&self) -> Vec<String> {
-        let leader = self.cached_leader();
-        let mut endpoints = Vec::with_capacity(self.configured.len() + 1);
-        if let Some(leader_endpoint) = &leader {
-            endpoints.push(leader_endpoint.clone());
-        }
-        // Guard the modulo: an empty configured list has nothing to rotate
-        // (the hint-only path already pushed the leader above).
-        if self.configured.is_empty() {
-            return endpoints;
-        }
-        let offset = self.rotation.fetch_add(1, Ordering::Relaxed) % self.configured.len();
-        for endpoint in self.configured[offset..]
+        let leader = self.fresh_leader();
+        let is_lost = leader.as_ref().is_some_and(CachedLeader::is_lost);
+        let leader = leader.map(|cached| cached.endpoint);
+        // Guard the modulo: an empty configured list has nothing to rotate, and
+        // only the leader is left.
+        let offset = match self.configured.len() {
+            0 => 0,
+            len => self.rotation.fetch_add(1, Ordering::Relaxed) % len,
+        };
+        let mut endpoints: Vec<String> = self.configured[offset..]
             .iter()
             .chain(&self.configured[..offset])
-        {
-            if Some(endpoint) != leader.as_ref() {
-                endpoints.push(endpoint.clone());
-            }
+            .filter(|endpoint| Some(*endpoint) != leader.as_ref())
+            .cloned()
+            .collect();
+        if let Some(leader) = leader {
+            let place = if is_lost { endpoints.len() } else { 0 };
+            endpoints.insert(place, leader);
         }
         endpoints
     }
@@ -1323,7 +1404,7 @@ mod tests {
         let pool = ChannelPool::new(Vec::new(), Some(connector), false, RetryPolicy::default());
 
         let (_client, cell) = pool
-            .client_with_cell("a:1")
+            .channel_with_cell("a:1")
             .await
             .expect("dial against the success connector must succeed");
         assert!(
@@ -1352,10 +1433,10 @@ mod tests {
         });
         let pool = ChannelPool::new(Vec::new(), Some(connector), false, RetryPolicy::default());
 
-        let (_first, cell1) = pool.client_with_cell("a:1").await.expect("first dial");
+        let (_first, cell1) = pool.channel_with_cell("a:1").await.expect("first dial");
         // Evict and re-dial so the map holds a different cell than `cell1`.
         pool.evict_if_current("a:1", &cell1);
-        let (_second, cell2) = pool.client_with_cell("a:1").await.expect("second dial");
+        let (_second, cell2) = pool.channel_with_cell("a:1").await.expect("second dial");
         assert!(
             !Arc::ptr_eq(&cell1, &cell2),
             "the re-dial must seat a fresh cell"
@@ -1607,5 +1688,65 @@ mod tests {
             sweeps_after_insert,
             "the recency refresh must not drag the cap sweep along with it"
         );
+    }
+
+    fn pool_of(endpoints: &[&str]) -> ChannelPool {
+        let endpoints = endpoints.iter().map(|&endpoint| endpoint.into()).collect();
+        let pool = ChannelPool::new(endpoints, None, false, RetryPolicy::default());
+        pool.pin_rotation_for_test(0);
+        pool
+    }
+
+    /// A lost leader is asked last, also when it is off the configured list, and
+    /// a repeated hint does not bring it back. A new epoch or a success does.
+    #[test]
+    fn lost_leader_is_asked_last_until_there_is_new_evidence() {
+        let is_first = |pool: &ChannelPool| pool.iter_round_robin()[0] == "leader:1";
+        let evidence: [fn(&ChannelPool); 2] = [
+            |pool| assert!(pool.compare_and_set_leader("leader:1".into(), Some(6))),
+            |pool| pool.record_success("leader:1", 5),
+        ];
+        for new_evidence in evidence {
+            let pool = pool_of(&["a:1", "b:1"]);
+            pool.record_success("leader:1", 5);
+            assert!(is_first(&pool));
+            pool.distrust("leader:1", Instant::now());
+            assert!(pool.distrusts("leader:1"));
+            assert_eq!(pool.iter_round_robin().last().unwrap(), "leader:1");
+            assert_eq!(pool.cached_leader().as_deref(), Some("leader:1"));
+
+            for epoch in [None, Some(4), Some(5)] {
+                assert!(pool.compare_and_set_leader("leader:1".into(), epoch));
+                assert!(!is_first(&pool), "a hint at {epoch:?} is not new");
+            }
+            new_evidence(&pool);
+            assert!(is_first(&pool));
+        }
+    }
+
+    /// Only a lost leader gives way to a hint that nothing ranks. Its epoch
+    /// still rejects an older leader.
+    #[test]
+    fn lost_leader_gives_way_to_a_hint_without_an_epoch() {
+        let pool = pool_of(&["a:1"]);
+        pool.record_success("leader:1", 5);
+        assert!(!pool.compare_and_set_leader("new:1".into(), None));
+        pool.distrust("leader:1", Instant::now());
+        assert!(!pool.compare_and_set_leader("old:1".into(), Some(4)));
+        assert!(pool.compare_and_set_leader("new:1".into(), None));
+        assert_eq!(pool.iter_round_robin(), ["new:1", "a:1"]);
+    }
+
+    /// A request that started before the last success of the leader says
+    /// nothing about it, and neither does the failure of another endpoint.
+    #[tokio::test(start_paused = true)]
+    async fn old_failure_does_not_distrust_a_leader_that_serves() {
+        let pool = pool_of(&["a:1", "b:1"]);
+        let asked_at = Instant::now();
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        pool.record_success("a:1", 5);
+        pool.distrust("a:1", asked_at);
+        pool.distrust("b:1", Instant::now());
+        assert_eq!(pool.iter_round_robin()[0], "a:1");
     }
 }

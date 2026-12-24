@@ -21,10 +21,20 @@
 //  limitations under the License.
 //
 
-//! Single-attempt dense GetSeq call and outcome classification. The dense path
-//! is non-idempotent, so ambiguous post-send failures are surfaced (SeqUncertain)
-//! rather than retried.
+//! The dense sequence requests and the meaning of their error statuses. A dense
+//! request is not repeatable, so an ambiguous failure after the send surfaces
+//! as `SeqUncertain` and is never retried.
 
+use tsoracle_core::Epoch;
+use tsoracle_proto::v1::tso_service_client::TsoServiceClient;
+use tsoracle_proto::v1::{
+    EpochWire, GetSeqBatchRequest, GetSeqBatchResponse, GetSeqRequest, GetSeqResponse,
+    SeqRequestEntry,
+};
+
+use crate::arrival::ObservedChannel;
+use crate::attempt::{Rejection, Request};
+use crate::channel_pool::{LeaderHintLookup, decode_leader_hint};
 use crate::error::ClientError;
 
 /// One contiguous dense block returned to the caller.
@@ -35,66 +45,145 @@ pub struct SeqBlock {
     pub epoch: u128,
 }
 
-/// Classification of a single GetSeq attempt.
-/// Note: on success the retry loop returns the `SeqBlock` directly;
-/// this enum only describes the non-success outcomes.
-#[cfg_attr(test, derive(Debug))]
-pub(crate) enum SeqAttemptOutcome {
-    /// Pre-commit-certain: the leader refused before any durable advance. Safe to
-    /// retry / follow the hint.
-    LeaderHint {
-        endpoint: String,
-        epoch: Option<u128>,
-    },
-    /// Ambiguous post-send failure: surfaced, never silently retried.
-    Uncertain,
-    Err(ClientError),
+/// Request for one block of `count` numbers of the sequence `key`.
+#[derive(Debug)]
+pub(crate) struct GetSeq<'a> {
+    pub(crate) key: &'a str,
+    pub(crate) count: u32,
 }
 
-/// Classify a failed GetSeq RPC. `sent` indicates the request reached the wire,
-/// making a commit possible. A NOT_LEADER hint is decoded by the caller via the
-/// shared leader_hint helper before this is reached; this handles the non-hint
-/// statuses.
+/// Request for one block per entry, which the server commits all or none.
+#[derive(Debug)]
+pub(crate) struct GetSeqBatch<'a> {
+    pub(crate) entries: &'a [(&'a str, u32)],
+}
+
+impl Request for GetSeq<'_> {
+    type Response = GetSeqResponse;
+    type Answer = SeqBlock;
+
+    const IS_REPEATABLE: bool = false;
+
+    async fn send(
+        &self,
+        client: &mut TsoServiceClient<ObservedChannel>,
+    ) -> Result<tonic::Response<GetSeqResponse>, tonic::Status> {
+        client
+            .get_seq(GetSeqRequest {
+                key: self.key.to_owned(),
+                count: self.count,
+            })
+            .await
+    }
+
+    /// A success means that the server committed an advance. A response that
+    /// does not describe the requested block, or that has no epoch, is a
+    /// protocol violation, and the client cannot tell which block it owns.
+    fn decode(&self, response: GetSeqResponse) -> Result<(SeqBlock, u128), ClientError> {
+        let epoch = required_epoch(response.epoch)?;
+        if response.key != self.key || response.count != self.count {
+            return Err(ClientError::SeqUncertain);
+        }
+        let block = SeqBlock {
+            start: response.start,
+            count: response.count,
+            epoch,
+        };
+        Ok((block, epoch))
+    }
+
+    fn rejection(status: &tonic::Status) -> Rejection {
+        dense_rejection(status)
+    }
+}
+
+impl Request for GetSeqBatch<'_> {
+    type Response = GetSeqBatchResponse;
+    type Answer = Vec<SeqBlock>;
+
+    const IS_REPEATABLE: bool = false;
+
+    async fn send(
+        &self,
+        client: &mut TsoServiceClient<ObservedChannel>,
+    ) -> Result<tonic::Response<GetSeqBatchResponse>, tonic::Status> {
+        let entries = self
+            .entries
+            .iter()
+            .map(|(key, count)| SeqRequestEntry {
+                key: (*key).to_owned(),
+                count: *count,
+            })
+            .collect();
+        client.get_seq_batch(GetSeqBatchRequest { entries }).await
+    }
+
+    /// The grants map to the entries by position, so each mismatch makes the
+    /// whole batch useless. See [`GetSeq::decode`].
+    fn decode(&self, response: GetSeqBatchResponse) -> Result<(Vec<SeqBlock>, u128), ClientError> {
+        let epoch = required_epoch(response.epoch)?;
+        if response.grants.len() != self.entries.len() {
+            return Err(ClientError::SeqUncertain);
+        }
+        let mut blocks = Vec::with_capacity(response.grants.len());
+        for ((key, count), grant) in self.entries.iter().zip(&response.grants) {
+            if grant.key != *key || grant.count != *count {
+                return Err(ClientError::SeqUncertain);
+            }
+            blocks.push(SeqBlock {
+                start: grant.start,
+                count: grant.count,
+                epoch,
+            });
+        }
+        Ok((blocks, epoch))
+    }
+
+    fn rejection(status: &tonic::Status) -> Rejection {
+        dense_rejection(status)
+    }
+}
+
+fn required_epoch(epoch: Option<EpochWire>) -> Result<u128, ClientError> {
+    epoch
+        .map(|epoch| Epoch::from_wire(epoch.hi, epoch.lo).0)
+        .ok_or(ClientError::SeqUncertain)
+}
+
+/// What an error status of a server says about a dense request.
 ///
-/// The dense path is non-idempotent, so the post-send (`sent == true`) default
-/// is **fail-uncertain**: any status that is not *explicitly* known to be
-/// pre-commit-certain is surfaced as [`SeqAttemptOutcome::Uncertain`] (never a
-/// definitive, retry-safe error). The server can only emit a post-send
-/// `INTERNAL` after attempting the durable fetch-add — the file driver maps a
-/// post-rename directory-fsync failure to a permanent fault → `INTERNAL` — so
-/// the advance may already be committed; treating it as retry-safe would let
-/// the caller double-spend a block. Only these codes are pre-commit-certain by
-/// construction and stay definitive even post-send (each is surfaced as
-/// [`ClientError::Rpc`], preserving the server's status and message):
+/// The default is **fail-uncertain**: only a status that proves that the server
+/// did not commit is definitive. The server can only emit an `INTERNAL` after
+/// attempting the durable fetch-add — the file driver maps a post-rename
+/// directory-fsync failure to a permanent fault → `INTERNAL` — so the advance
+/// may already be committed; treating it as retry-safe would let the caller
+/// double-spend a block. Only these codes are pre-commit-certain by construction
+/// (each is surfaced as [`ClientError::Rpc`], preserving the server's status and
+/// message):
 ///   * `InvalidArgument` — request validation, before any state is touched
 ///     (e.g. an over-cap `count` the server rejects as `SeqCountTooLarge`).
 ///   * `ResourceExhausted` — the per-key cardinality cap is checked before the
 ///     durable write.
 ///   * `Unimplemented` — the driver has no dense support and never advances.
+///   * `FailedPrecondition` — two rejections share this code, and both are
+///     pre-commit. With a leader-hint trailer, the server does not lead. Without
+///     one, the leader rejects the request (e.g. `SeqOverflow`). The timestamp
+///     path has no such second meaning, so there an absent trailer is an
+///     election.
 ///
-/// `FailedPrecondition` (overflow / NOT_LEADER) is intercepted by the caller
-/// before this function and is likewise pre-commit; it only reaches here with
-/// `sent == false`, where it is surfaced as a definitive error. Connect-phase
-/// transport failures never reach this function — the retry loop handles them
-/// in its connect arm — so there is no pre-send "ride-out" outcome here.
-pub(crate) fn classify_seq_status(status: tonic::Status, sent: bool) -> SeqAttemptOutcome {
+/// The caller first checks that the status arrived from a server, see
+/// [`crate::arrival`]. The client library can use these codes for a broken
+/// connection or an answer that it cannot read, and such a status proves nothing
+/// about the server.
+fn dense_rejection(status: &tonic::Status) -> Rejection {
     use tonic::Code;
     match status.code() {
-        // Pre-commit-certain regardless of send → definitive. The server's
-        // status is preserved (surfaced as `ClientError::Rpc`) so the caller
-        // sees the real reason — e.g. an over-cap `count` rejected as
-        // INVALID_ARGUMENT (`SeqCountTooLarge`) — rather than a lossy
-        // reclassification. `InvalidSeqKey` stays reserved for the client-side
-        // pre-check in `Client::get_seq`, not server-reported validation.
-        Code::InvalidArgument | Code::ResourceExhausted | Code::Unimplemented => {
-            SeqAttemptOutcome::Err(ClientError::from(status))
-        }
-        // Post-send and not provably pre-commit → ambiguous (incl. INTERNAL,
-        // UNKNOWN, ABORTED, and transport-class Unavailable/DeadlineExceeded).
-        _ if sent => SeqAttemptOutcome::Uncertain,
-        // Pre-send (only the bare-FailedPrecondition path passes `sent == false`)
-        // → definitive.
-        _ => SeqAttemptOutcome::Err(ClientError::from(status)),
+        Code::FailedPrecondition => match decode_leader_hint(status) {
+            LeaderHintLookup::Absent => Rejection::Final,
+            LeaderHintLookup::Decoded(_) | LeaderHintLookup::Malformed => Rejection::DoesNotLead,
+        },
+        Code::InvalidArgument | Code::ResourceExhausted | Code::Unimplemented => Rejection::Final,
+        _ => Rejection::Uncertain,
     }
 }
 
@@ -103,64 +192,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classify_unavailable_after_send_is_uncertain() {
+    fn unavailable_is_uncertain() {
         let status = tonic::Status::unavailable("connection reset");
-        // `sent` = the request was put on the wire (post-send ambiguity).
-        let outcome = classify_seq_status(status, true);
-        assert!(matches!(outcome, SeqAttemptOutcome::Uncertain));
+        assert_eq!(dense_rejection(&status), Rejection::Uncertain);
     }
 
     #[test]
-    fn classify_unavailable_before_send_is_definitive() {
-        // Connect-phase transport failures are handled by the retry loop's
-        // connect arm, never here, so a transport status reaching this function
-        // with `sent == false` (an unusual case) is surfaced as a definitive
-        // error rather than a ride-out signal.
-        let status = tonic::Status::unavailable("no connection established");
-        let outcome = classify_seq_status(status, false);
-        assert!(matches!(
-            outcome,
-            SeqAttemptOutcome::Err(ClientError::Rpc(_))
-        ));
-    }
-
-    #[test]
-    fn classify_internal_after_send_is_uncertain() {
+    fn internal_is_uncertain() {
         // INTERNAL is the server's mapping for a permanent driver fault, which
         // the file driver can emit *after* the durable rename (a failed dir
-        // fsync) — the advance may already be committed. Post-send it is
-        // therefore ambiguous and MUST surface as Uncertain, never a definitive
+        // fsync) — the advance may already be committed. It is therefore
+        // ambiguous and MUST surface as Uncertain, never a definitive
         // (retry-safe) error, or the caller could double-spend a block.
         let status = tonic::Status::internal("permanent driver fault");
-        let outcome = classify_seq_status(status, true);
-        assert!(
-            matches!(outcome, SeqAttemptOutcome::Uncertain),
-            "post-send INTERNAL must be Uncertain",
-        );
+        assert_eq!(dense_rejection(&status), Rejection::Uncertain);
     }
 
     #[test]
-    fn classify_resource_exhausted_after_send_is_definitive() {
+    fn resource_exhausted_is_final() {
         // The cardinality cap is checked before any durable write, so
-        // ResourceExhausted is pre-commit-certain even once the request reached
-        // the wire — a definitive error, not Uncertain.
+        // ResourceExhausted is pre-commit-certain.
         let status = tonic::Status::resource_exhausted("cardinality cap reached");
-        let outcome = classify_seq_status(status, true);
-        assert!(
-            matches!(outcome, SeqAttemptOutcome::Err(_)),
-            "post-send ResourceExhausted is pre-commit-certain → definitive Err",
-        );
+        assert_eq!(dense_rejection(&status), Rejection::Final);
     }
 
     #[test]
-    fn classify_unimplemented_after_send_is_definitive() {
+    fn unimplemented_is_final() {
         // UNIMPLEMENTED means the driver has no dense support and rejected the
-        // request before any durable advance — pre-commit-certain → definitive.
+        // request before any durable advance.
         let status = tonic::Status::unimplemented("dense sequences unsupported");
-        let outcome = classify_seq_status(status, true);
-        assert!(
-            matches!(outcome, SeqAttemptOutcome::Err(_)),
-            "post-send UNIMPLEMENTED is pre-commit-certain → definitive Err",
-        );
+        assert_eq!(dense_rejection(&status), Rejection::Final);
+    }
+
+    #[test]
+    fn failed_precondition_without_a_trailer_is_final() {
+        let status = tonic::Status::failed_precondition("sequence overflow");
+        assert_eq!(dense_rejection(&status), Rejection::Final);
     }
 }

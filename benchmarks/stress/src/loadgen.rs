@@ -80,7 +80,8 @@ pub struct ClientTaskCfg {
 /// Returns `Err` only on non-transient `ClientError` (programmer error per
 /// spec § "Client RPC errors"); transient errors are retried, with retries
 /// exceeding the deadline budget emitting a `LivenessIncident` and the call
-/// being abandoned (loop continues with the next call).
+/// being abandoned (loop continues with the next call). The client waits for an
+/// election inside one call, so the deadline also ends a call that still waits.
 pub async fn client_task(cfg: ClientTaskCfg) -> Result<u64, tsoracle_client::ClientError> {
     // Warmup: discard results. Honors `stop` between iterations and inside
     // each retry loop so the harness's `--duration` timer can always end
@@ -116,15 +117,25 @@ pub async fn client_task(cfg: ClientTaskCfg) -> Result<u64, tsoracle_client::Cli
     let mut timestamps_issued: u64 = 0;
     while !cfg.stop.load(Ordering::Relaxed) {
         let started = Instant::now();
+        let deadline = tokio::time::Instant::from_std(started + cfg.liveness_deadline);
         let mut attempts: u32 = 0;
         let issued_at = started;
         let timestamps = loop {
             attempts += 1;
-            let result = if cfg.batch_size == 1 {
-                cfg.client.get_ts().await.map(|t| vec![t])
-            } else {
-                cfg.client.get_ts_batch(cfg.batch_size).await
+            let call = async {
+                if cfg.batch_size == 1 {
+                    cfg.client.get_ts().await.map(|t| vec![t])
+                } else {
+                    cfg.client.get_ts_batch(cfg.batch_size).await
+                }
             };
+            let result = tokio::time::timeout_at(deadline, call)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(ClientError::Rpc(tonic::Status::deadline_exceeded(
+                        "no answer before the liveness deadline",
+                    )))
+                });
             match result {
                 Ok(ts) => break ts,
                 Err(e) if is_transient(&e) => {
@@ -171,6 +182,13 @@ pub async fn client_task(cfg: ClientTaskCfg) -> Result<u64, tsoracle_client::Cli
     Ok(timestamps_issued)
 }
 
+/// Return when `stop` is set.
+async fn stopped(stop: &AtomicBool) {
+    while !stop.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn issue_one(
     client: &Client,
     batch_size: u32,
@@ -187,13 +205,21 @@ async fn issue_one(
         if stop.load(Ordering::Relaxed) {
             return Err(tsoracle_client::ClientError::NoReachableEndpoints);
         }
-        let result = if batch_size == 1 {
-            client.get_ts().await.map(|_| 1u64)
-        } else {
-            client
-                .get_ts_batch(batch_size)
-                .await
-                .map(|b| b.len() as u64)
+        let call = async {
+            if batch_size == 1 {
+                client.get_ts().await.map(|_| 1u64)
+            } else {
+                client
+                    .get_ts_batch(batch_size)
+                    .await
+                    .map(|b| b.len() as u64)
+            }
+        };
+        // One call can wait for an election for its complete overall deadline,
+        // so `stop` must also end a call that is in flight.
+        let result = tokio::select! {
+            result = call => result,
+            () = stopped(stop) => continue,
         };
         match result {
             Ok(n) => return Ok(n),

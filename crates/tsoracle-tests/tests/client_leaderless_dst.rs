@@ -375,6 +375,54 @@ fn a_call_reports_not_leader_at_its_deadline_when_no_leader_comes() {
     }
 }
 
+/// Callers that share a client also share a request. The deadline of each one counts from its own
+/// arrival: it does not start again when the request of the callers before it ends, and a younger
+/// caller in the same request does not move it.
+#[test]
+fn a_caller_behind_another_one_waits_only_until_its_own_deadline() {
+    // The first caller is alone in the first request. The others share the second one.
+    const ARRIVALS: [Duration; 3] = [
+        Duration::ZERO,
+        Duration::from_secs(5),
+        Duration::from_secs(12),
+    ];
+    let cluster = Cluster::new();
+    let mut sim = simulation();
+    cluster.start_servers(&mut sim);
+    cluster.lose_leader(Epoch(1));
+
+    let ended = Arc::new(AtomicU64::new(0));
+    let calls = ended.clone();
+    sim.client("callers", async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let client = sim_client().await?;
+        let call = |arrival| {
+            let client = &client;
+            let calls = &calls;
+            async move {
+                tokio::time::sleep(arrival).await;
+                let started = tokio::time::Instant::now();
+                let error = client.get_ts().await.expect_err("no node leads");
+                let elapsed = started.elapsed();
+                println!("caller at {arrival:?}: {elapsed:?}, {error}");
+                assert!(
+                    elapsed.abs_diff(OVERALL_DEADLINE) <= Duration::from_millis(100),
+                    "the caller at {arrival:?} must wait until its deadline; it ended at {elapsed:?}",
+                );
+                match error {
+                    ClientError::Rpc(status) => assert_eq!(status.message(), "not leader"),
+                    other => panic!("the caller at {arrival:?} must learn that no node leads: {other:?}"),
+                }
+                calls.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        futures::future::join_all(ARRIVALS.map(call)).await;
+        Ok(())
+    });
+    sim.run().unwrap();
+    assert_eq!(ended.load(Ordering::SeqCst), ARRIVALS.len() as u64);
+}
+
 /// Sequence calls wait across a leader change, and no wait spends a second block.
 #[test]
 fn sequence_calls_wait_for_the_next_leader_and_leave_no_hole() {

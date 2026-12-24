@@ -26,13 +26,16 @@
 // for the lib's own unit tests; integration tests are separate compilation units.
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
+mod arrival;
 mod attempt;
 mod budget;
+mod caller_deadline;
 mod channel_pool;
 mod driver;
 mod driver_supervisor;
 mod error;
 mod leader_hint;
+mod pass;
 mod response;
 mod retry;
 mod retry_policy;
@@ -62,13 +65,15 @@ use tsoracle_proto::v1::tso_service_client::TsoServiceClient;
 /// slot and round-trip to learn the same thing from the server.
 pub(crate) const MAX_TIMESTAMPS_PER_RPC: u32 = LOGICAL_MAX + 1;
 
+use crate::arrival::{ObservedChannel, StatusClass, observe};
+use crate::caller_deadline::CallerDeadline;
 use crate::channel_pool::ChannelPool;
 
-type ControlPlaneClient = (
+type ControlPlaneChannel = (
     String,
     Duration,
     crate::budget::PairBudget,
-    TsoServiceClient<Channel>,
+    Channel,
     Arc<OnceCell<Channel>>,
 );
 
@@ -173,13 +178,18 @@ impl ClientBuilder {
             self.tls_required,
             self.retry_policy,
         ));
+        let deadline = CallerDeadline::new(
+            pool.retry_policy().overall_deadline,
+            pool.last_refusal().clone(),
+        );
         let pool_for_rpc = pool.clone();
         let driver = driver::Driver::spawn(
-            move |count| {
+            move |count, deadline| {
                 let pool = pool_for_rpc.clone();
-                Box::pin(async move { retry::issue_rpc(&pool, count).await })
+                Box::pin(async move { retry::issue_rpc(&pool, count, deadline).await })
             },
             self.flush_interval,
+            deadline,
         );
         Ok(Client { pool, driver })
     }
@@ -203,15 +213,26 @@ impl Client {
     /// asserting that a client has converged to the expected leader. It
     /// reflects the cache as last updated by a completed RPC — it neither
     /// triggers nor waits on any network round-trip, and the TTL check is
-    /// lazy (an expired entry reads as `None`).
+    /// lazy (an expired entry reads as `None`). An endpoint that just failed
+    /// stays in the cache until a peer names another leader, although
+    /// [`Client::get_ts`] and the sequence calls no longer start with it.
     pub fn cached_leader(&self) -> Option<String> {
         self.pool.cached_leader()
     }
 
+    /// Request one timestamp.
+    ///
+    /// While the cluster has no leader, the call waits for the next one and asks
+    /// again, for at most [`RetryPolicy::overall_deadline`] from its start. It
+    /// then returns `ClientError::Rpc` with the `FAILED_PRECONDITION` of the
+    /// servers. Use a shorter `overall_deadline` to get this error earlier.
     pub async fn get_ts(&self) -> Result<Timestamp, ClientError> {
         Ok(self.driver.request(1).await?[0])
     }
 
+    /// Request `count` timestamps with one call. The timestamps are consecutive.
+    ///
+    /// The call waits for the next leader as [`Client::get_ts`] does.
     pub async fn get_ts_batch(&self, count: u32) -> Result<Vec<Timestamp>, ClientError> {
         if count == 0 || count > MAX_TIMESTAMPS_PER_RPC {
             return Err(ClientError::InvalidCount(count));
@@ -230,6 +251,13 @@ impl Client {
     ///
     /// All other errors are pre-commit-certain (the server rejected the request
     /// before any durable advance) and are safe to retry.
+    ///
+    /// While the cluster has no leader, the call waits for the next one and asks
+    /// again, within [`RetryPolicy::overall_deadline`]. It sends a request again
+    /// only after a server refused it because that server does not lead. Upgrade
+    /// the servers before the clients: an older server can send this refusal after
+    /// the advance, and the repeated request then leaves a hole in the sequence. No
+    /// value is issued twice.
     ///
     /// The client only pre-rejects universally-invalid inputs — an empty/oversized
     /// `key` and a zero `count` (a block always covers at least one ordinal).
@@ -256,6 +284,8 @@ impl Client {
     /// entire batch may or may not have committed — do NOT retry; reconcile
     /// first (the atomic server contract means it is all-or-nothing, so there is
     /// never a partial mix to untangle). All other errors are pre-commit-certain.
+    ///
+    /// The call waits for the next leader as [`Client::get_seq`] does.
     ///
     /// Client-side pre-checks reject only universally-invalid input: an empty
     /// batch, a duplicate key, an empty/oversized key, or a zero count. The
@@ -285,7 +315,7 @@ impl Client {
         retry::issue_seq_batch_rpc(&self.pool, entries).await
     }
 
-    async fn control_plane_client(&self) -> Result<ControlPlaneClient, ClientError> {
+    async fn control_plane_channel(&self) -> Result<ControlPlaneChannel, ClientError> {
         let endpoint = self
             .pool
             .cached_leader()
@@ -293,8 +323,8 @@ impl Client {
             .ok_or(ClientError::NoReachableEndpoints)?;
         let budget = self.pool.retry_policy().per_attempt_deadline;
         let pair = crate::budget::PairBudget::start(budget);
-        let (svc, cell) =
-            match tokio::time::timeout(budget, self.pool.client_with_cell(&endpoint)).await {
+        let (channel, cell) =
+            match tokio::time::timeout(budget, self.pool.channel_with_cell(&endpoint)).await {
                 Ok(Ok(leased)) => leased,
                 Ok(Err(err)) => return Err(err),
                 Err(_) => {
@@ -303,7 +333,7 @@ impl Client {
                     ))));
                 }
             };
-        Ok((endpoint, budget, pair, svc, cell))
+        Ok((endpoint, budget, pair, channel, cell))
     }
 
     async fn control_plane_rpc<ProtoResponse, Output, Rpc, RpcFuture, Map>(
@@ -312,13 +342,14 @@ impl Client {
         map: Map,
     ) -> Result<Output, ClientError>
     where
-        Rpc: FnOnce(TsoServiceClient<Channel>) -> RpcFuture,
+        Rpc: FnOnce(TsoServiceClient<ObservedChannel>) -> RpcFuture,
         RpcFuture: Future<Output = Result<tonic::Response<ProtoResponse>, tonic::Status>>,
         Map: FnOnce(ProtoResponse) -> Result<ControlPlaneReply<Output>, ClientError>,
     {
-        let (endpoint, budget, pair, svc, cell) = self.control_plane_client().await?;
+        let (endpoint, budget, pair, channel, cell) = self.control_plane_channel().await?;
+        let (svc, arrival) = observe(channel);
         let rpc_budget = pair.remaining();
-        let err = match tokio::time::timeout(rpc_budget, rpc(svc)).await {
+        let (status, class) = match tokio::time::timeout(rpc_budget, rpc(svc)).await {
             Ok(Ok(response)) => {
                 let reply = map(response.into_inner())?;
                 // A reply only the serving leader can produce refreshes the cached leader under the same monotone-forward rule a successful `get_ts` uses. Without it a caller that only issues lease RPCs keeps a seated hint for exactly `leader_ttl`, then falls back to the first configured endpoint and is redirected again, once per TTL.
@@ -341,20 +372,23 @@ impl Client {
                         status.clone(),
                     );
                 }
-                ClientError::Rpc(status)
+                let class = arrival.classify(&status);
+                (status, class)
             }
-            // A timed-out RPC surfaces as `DeadlineExceeded` (transport-class
-            // per `is_transport_failure`), so the eviction tail below drops the
+            // No answer came in time, so the eviction tail below drops the
             // possibly-half-open channel — matching the `get_ts` attempt path.
-            Err(_) => ClientError::Rpc(tonic::Status::deadline_exceeded(format!(
-                "rpc exceeded its share of per_attempt_deadline \
-                 ({rpc_budget:?} of {budget:?})"
-            ))),
+            Err(_) => {
+                let status = tonic::Status::deadline_exceeded(format!(
+                    "rpc exceeded its share of per_attempt_deadline \
+                     ({rpc_budget:?} of {budget:?})"
+                ));
+                (status, StatusClass::OutOfService)
+            }
         };
-        if crate::retry_policy::is_transport_failure(&err) {
+        if class == StatusClass::OutOfService {
             self.pool.evict_if_current(&endpoint, &cell);
         }
-        Err(err)
+        Err(ClientError::Rpc(status))
     }
 
     /// Read the leader's current safe-point in physical-millisecond units.
@@ -369,8 +403,8 @@ impl Client {
     /// to drain; a caller polling for freshness retries the next tick rather
     /// than the next endpoint. The one `(connect, RPC)` pair is bounded by
     /// [`RetryPolicy::per_attempt_deadline`] (shared across both phases via
-    /// `PairBudget`, exactly like one `get_ts` attempt), and a transport-class
-    /// failure evicts the cached channel so a half-open / black-holing
+    /// `PairBudget`, exactly like one `get_ts` attempt), and a request that no server
+    /// answers evicts the cached channel so a half-open / black-holing
     /// connection is dropped before the next poll lands on it.
     pub async fn get_current_max_safe(&self) -> Result<MaxSafe, ClientError> {
         self.control_plane_rpc(

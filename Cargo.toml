@@ -72,6 +72,8 @@ clap               = { version = "4", features = ["derive"] }
 crc32c             = "0.6"
 futures            = "0.3"
 hdrhistogram       = "7"
+http               = "1"
+http-body          = "1"
 humantime          = "2"
 humantime-serde    = "1"
 husky-rs           = "0.3"
@@ -100,6 +102,7 @@ tonic              = "0.14"
 tonic-prost        = "0.14"
 tonic-prost-build  = "0.14"
 tonic-reflection   = "0.14"
+tower-service      = "0.3"
 tracing            = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 openraft           = { version = "0.10.2", features = ["serde", "type-alias"] }

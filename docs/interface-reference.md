@@ -117,7 +117,7 @@ Allocate a contiguous block of `count` dense ordinals for a named `key` — a ga
 | `UNAVAILABLE` | A transient driver fault (storage hiccup, momentary quorum loss); the advance did not commit. | — | Yes |
 | `INTERNAL` | A permanent driver fault or violated invariant reached after the request was admitted; the durable advance may have committed. | — | **No** — ambiguous |
 
-Because the dense path is non-idempotent, `tsoracle-client` treats any post-send failure that is *not* provably pre-commit-certain (a transport timeout after the request was sent, or `INTERNAL`) as `ClientError::SeqUncertain` and does **not** retry it — the advance may already have committed. Every pre-commit-certain status above is handled or retried normally. See [GetSeq — dense, gapless sequences](client-api-and-usage.md#getseq--dense-gapless-sequences) for the caller's reconciliation contract.
+Because the dense path is non-idempotent, `tsoracle-client` treats any post-send failure that is *not* provably pre-commit-certain (a transport timeout after the request was sent, or `INTERNAL`) as `ClientError::SeqUncertain` and does **not** retry it — the advance may already have committed. Every pre-commit-certain status above is handled or retried normally. For the not-leader case, this needs a server that refuses only before the advance enters the log, so [upgrade the servers before the clients](operations.md#client-retry-behavior). See [GetSeq — dense, gapless sequences](client-api-and-usage.md#getseq--dense-gapless-sequences) for the caller's reconciliation contract.
 
 #### RPC: `AcquireLease`
 
@@ -211,8 +211,8 @@ When `GetTs` returns `FAILED_PRECONDITION`, the server attaches a binary metadat
 
 | `LeaderHint` field | Type | Semantics |
 |---|---|---|
-| `leader_endpoint` | `optional string` (1) | Scheme-less `host:port` of the leader's `TsoService` endpoint as known to this node. Absent on cold start or right after a leadership change. **The string must not carry a `http://` or `https://` scheme** — the client rejects a scheme-bearing hint to defend against TLS downgrade. |
-| `leader_epoch` | `optional EpochWire` (2) | The leader's 128-bit epoch, bundled as a nested message so a half-populated epoch is unrepresentable on the wire. Either both halves are present (`epoch.hi`, `epoch.lo`) or neither is. |
+| `leader_endpoint` | `optional string` (1) | Scheme-less `host:port` of the leader's `TsoService` endpoint as known to this node. Absent when no leader is known, for example on cold start or right after a leadership change. **The string must not carry a `http://` or `https://` scheme** — the client rejects a scheme-bearing hint to defend against TLS downgrade. |
+| `leader_epoch` | `optional EpochWire` (2) | The leader's 128-bit epoch, bundled as a nested message so a half-populated epoch is unrepresentable on the wire. Either both halves are present (`epoch.hi`, `epoch.lo`) or neither is. It ranks the endpoint of the same hint; without an endpoint it has no use for a client. |
 
 ```
 EpochWire {
@@ -224,7 +224,9 @@ EpochWire {
 **Contract:**
 
 - The hint is **advisory**, not authoritative. A stale hint costs an extra client round-trip; it does not affect correctness.
+- A hint without a `leader_endpoint` says the same as a not-leader refusal without a trailer: no leader is known yet. A client waits and retries.
 - A hint whose `leader_epoch` is strictly smaller than the client's cached leader epoch is dropped (the client treats it as evidence of a delayed response from an old term).
+- A hint without a `leader_epoch` has no order. While a cached leader with a known epoch serves, the client follows such a hint only to a configured endpoint. After the cached leader failed, the client follows it to each endpoint.
 - The metadata key is suffixed `-bin` per gRPC convention; consumers must request binary metadata and base64-decode if their gRPC stack does not handle that automatically.
 
 See [The leader-hint trailer](key-subsystems.md#the-leader-hint-trailer) for the consumption protocol on the client side.
