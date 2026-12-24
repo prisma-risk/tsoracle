@@ -46,6 +46,8 @@ use super::tls_tests::{mint, node_material};
 use super::*;
 use crate::peer_tls::PeerTlsMaterial;
 
+mod stop;
+
 /// Simulated time between two looks at a call.
 const STEP: Duration = Duration::from_millis(50);
 
@@ -134,26 +136,32 @@ fn assert_limit(took: Duration, limit: Duration) {
 // ---------------------------------------------------------------------------
 
 /// A listener with a full accept queue. The kernel drops each further SYN.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct SilentAddress {
     addr: SocketAddr,
-    _listener: TcpListener,
-    _queued: Vec<TcpStream>,
+    listener: TcpListener,
+    queued: Vec<TcpStream>,
 }
 
 /// Call this before [`stop_clock`].
 async fn silent_address(on: &str) -> SilentAddress {
+    silent_listener(on, 0).await
+}
+
+/// Call this before [`stop_clock`].
+async fn silent_listener(on: &str, backlog: u32) -> SilentAddress {
     let socket = TcpSocket::new_v4().unwrap();
     socket.bind(on.parse().unwrap()).unwrap();
     let addr = socket.local_addr().unwrap();
-    let listener = socket.listen(0).unwrap();
+    let listener = socket.listen(backlog).unwrap();
     let mut queued = Vec::new();
     while let Ok(stream) = timeout(Duration::from_secs(3), TcpStream::connect(addr)).await {
         queued.push(stream.unwrap());
     }
     SilentAddress {
         addr,
-        _listener: listener,
-        _queued: queued,
+        listener,
+        queued,
     }
 }
 

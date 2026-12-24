@@ -68,6 +68,7 @@ rcgen    = { workspace = true }
 serde    = { workspace = true }
 tempfile = { workspace = true }
 tokio    = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "test-util", "time"] }
+tracing-subscriber = { workspace = true }
 
 # Without `required-features`, `cargo test -p tsoracle-standalone` (developer
 # default, no `--features test-support`) silently compiles these test files to

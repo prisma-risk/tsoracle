@@ -332,6 +332,26 @@ mod tests {
         handle.shutdown().await;
     }
 
+    /// A panic after the request to stop is not a clean stop, so it trips the
+    /// signal like any other panic.
+    #[tokio::test]
+    async fn supervised_panic_during_a_requested_stop_trips_fatal() {
+        let fatal = FatalSignal::new();
+        let mut handle = TransportHandle::spawn_supervised(
+            "test server",
+            fatal.clone(),
+            |shutdown| async move {
+                shutdown.await;
+                panic!("server task blew up during its drain");
+                #[allow(unreachable_code)]
+                Ok::<(), std::io::Error>(())
+            },
+        );
+        assert_eq!(fatal.check(), None);
+        handle.shutdown().await;
+        assert_eq!(fatal.check(), Some("test server"));
+    }
+
     /// Dropping the handle without calling `shutdown()` is intentional
     /// teardown (the cancel sender drop resolves the shutdown future), not a
     /// server death: no trip.
