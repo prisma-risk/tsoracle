@@ -5,7 +5,7 @@
 # stage for RUN to see it.
 ARG FEATURES=""
 
-FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS build
+FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS build
 ARG FEATURES
 WORKDIR /src
 # RocksDB (openraft toolkit) needs clang+cmake for bindgen; tsoracle-proto
@@ -18,7 +18,7 @@ RUN cargo build --release -p tsoracle --bin tsoracle ${FEATURES:+--no-default-fe
 
 # This runtime stage must stay in sync with deploy/Dockerfile.release. The only intentional difference is where the tsoracle binary is copied from.
 # the release runners ship a newer glibc than bookworm provides, so release binaries use trixie-slim at runtime.
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS runtime
 # OCI image metadata. IMAGE_TITLE/IMAGE_DESCRIPTION are passed per-variant by the
 # release-images workflow so each driver image (tsoracle-file, tsoracle-openraft,
 # tsoracle) carries its own description; defaults cover a bare `docker build`. This
