@@ -41,8 +41,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::future::{BoxFuture, Shared};
-use futures::{FutureExt, StreamExt};
+use futures::StreamExt;
 use openraft::error::{NetworkError, RPCError, StreamingError, Unreachable};
 use openraft::errors::ReplicationClosed;
 use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
@@ -55,12 +54,17 @@ use openraft::type_config::alias::{LogIdOf, SnapshotOf, VoteOf};
 use openraft_legacy::network_v1::AppendEntriesResponse;
 use tokio::sync::Mutex;
 use tokio::time::{Instant, timeout, timeout_at};
-use tonic::transport::{Channel, ClientTlsConfig};
+use tonic::transport::ClientTlsConfig;
 
 use tsoracle_driver_openraft::{NodeCapabilities, OpenraftPeer as Node, TypeConfig};
 use tsoracle_openraft_toolkit::{
     BASELINE_WRITE_VERSION, MAX_READABLE_VERSION, MIN_READABLE_VERSION,
 };
+
+mod peer_dial;
+
+use peer_dial::{Lookup, PeerClient, Pool, PooledDial, system_lookup};
+
 type NodeId = u64;
 
 pub mod proto {
@@ -70,7 +74,6 @@ pub mod proto {
 use proto::RaftMessage;
 use proto::SnapshotChunk;
 use proto::SnapshotHeader;
-use proto::raft_peer_service_client::RaftPeerServiceClient;
 use proto::raft_peer_service_server::{RaftPeerService, RaftPeerServiceServer};
 use proto::snapshot_chunk::Kind as ChunkKind;
 
@@ -152,78 +155,9 @@ const SNAPSHOT_STREAM_TIMEOUT: Duration = Duration::from_secs(60);
 const SNAPSHOT_SEND_TIMEOUT: Duration =
     SNAPSHOT_STREAM_TIMEOUT.saturating_add(Duration::from_secs(30));
 
-/// Limit of the TCP connect of a dial, and of each reconnect that tonic does on
-/// a pooled channel. A peer that restarts can get a new address while its name
-/// still resolves to the old one. Nothing answers there, and without a limit
-/// the kernel tries for about two minutes. A dial resolves the name only at its
-/// start, so this limit is also the time until the name is resolved again.
-const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
-
-/// Limit of a complete dial: name lookup, TCP connect and TLS handshake. It is
-/// longer than the 5 s that a resolver usually waits for its first name server,
-/// so a lookup that needs the second one can complete.
-const PEER_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// HTTP/2 keepalive of a peer channel. It pings only while a call is open. A
-/// peer that goes away without a FIN or an RST thus fails a snapshot after the
-/// interval plus the timeout, and not at [`SNAPSHOT_SEND_TIMEOUT`]. A unary call
-/// does not depend on it, because it ends at its own deadline.
-const PEER_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
-
-/// Time that the peer has to answer a keepalive ping. A ping waits behind the
-/// data that is already on its way, and the flow control window of the receiver
-/// permits up to 1 MiB of that. The largest state is about 2.7 MB, so
-/// [`SNAPSHOT_STREAM_TIMEOUT`] permits a link of only 45 KB/s, and 1 MiB then
-/// needs about 23 s. With a shorter timeout, each snapshot on such a link would
-/// fail although the peer is alive.
-const PEER_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(25);
-
-// ---------------------------------------------------------------------------
-// Pool type + eviction.
-// ---------------------------------------------------------------------------
-
-type PeerClient = RaftPeerServiceClient<Channel>;
-
-/// A dial of one peer, shared by the calls that need it. A complete dial stays
-/// in the pool as the connection.
-///
-/// The dial makes progress while a call waits for it, and it can outlast that
-/// call. On a link where the TCP and TLS handshakes take longer than a
-/// heartbeat deadline, the next heartbeat thus continues the dial. A dial that
-/// ended with each call would never connect such a peer.
-type PeerDial = Shared<BoxFuture<'static, Result<PeerClient, Unreachable<TypeConfig>>>>;
-
-type Pool = Arc<Mutex<HashMap<(NodeId, String), PeerDial>>>;
-
-/// The pool entry that a call uses. A failed call removes its entry through this
-/// value and not by the name of the peer: when an old call fails late, the pool
-/// can already have a new dial or connection for the same peer.
-struct PooledDial {
-    pool: Pool,
-    key: (NodeId, String),
-    /// Never polled itself, only its clones. A handle that was polled to its
-    /// end no longer knows its dial, and `ptr_eq` is then false.
-    dial: PeerDial,
-}
-
-impl PooledDial {
-    /// The client, if the dial is complete and did not fail.
-    fn client(&self) -> Option<PeerClient> {
-        self.dial.peek()?.as_ref().ok().cloned()
-    }
-
-    /// Remove this dial from the pool, so that the next call dials again. A
-    /// different dial of the same peer stays.
-    async fn evict(&self) {
-        let mut pool = self.pool.lock().await;
-        if pool
-            .get(&self.key)
-            .is_some_and(|dial| dial.ptr_eq(&self.dial))
-        {
-            pool.remove(&self.key);
-        }
-    }
-}
+/// Time that one snapshot call waits for a connection. The next call continues
+/// the dials.
+const SNAPSHOT_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A cheap, thread-safe reader of the node's current active write version.
 /// Read at each RPC (not cached) so a future activation flip takes effect on the
@@ -277,31 +211,6 @@ async fn unary_call<Body>(
     }
 }
 
-/// Connect to `addr`. Each dial builds its own connector, which resolves the
-/// name in `addr` again.
-async fn dial(
-    addr: String,
-    tls: Option<ClientTlsConfig>,
-) -> Result<PeerClient, Unreachable<TypeConfig>> {
-    let endpoint = match tls {
-        Some(tls) => Channel::from_shared(format!("https://{addr}"))
-            .map_err(|err| Unreachable::new(&err))?
-            .tls_config(tls)
-            .map_err(|err| Unreachable::new(&err))?,
-        None => {
-            Channel::from_shared(format!("http://{addr}")).map_err(|err| Unreachable::new(&err))?
-        }
-    }
-    .connect_timeout(PEER_CONNECT_TIMEOUT)
-    .http2_keep_alive_interval(PEER_KEEPALIVE_INTERVAL)
-    .keep_alive_timeout(PEER_KEEPALIVE_TIMEOUT);
-    let channel = timeout(PEER_DIAL_TIMEOUT, endpoint.connect())
-        .await
-        .map_err(|_elapsed| timed_out("peer dial", PEER_DIAL_TIMEOUT))?
-        .map_err(|err| Unreachable::new(&err))?;
-    Ok(PeerClient::new(channel))
-}
-
 // ---------------------------------------------------------------------------
 // PeerFactory — constructs PeerNetwork instances for each target node.
 // ---------------------------------------------------------------------------
@@ -309,6 +218,7 @@ async fn dial(
 pub struct PeerFactory {
     pool: Pool,
     tls: Option<ClientTlsConfig>,
+    lookup: Lookup,
     active_write_version: WriteVersionSource,
 }
 
@@ -316,6 +226,7 @@ impl PeerFactory {
     pub fn new(tls: Option<ClientTlsConfig>, active_write_version: WriteVersionSource) -> Self {
         Self {
             pool: Arc::new(Mutex::new(HashMap::new())),
+            lookup: system_lookup(),
             tls,
             active_write_version,
         }
@@ -331,6 +242,7 @@ impl RaftNetworkFactory<TypeConfig> for PeerFactory {
             addr: node.addr.clone(),
             pool: self.pool.clone(),
             tls: self.tls.clone(),
+            lookup: self.lookup.clone(),
             active_write_version: self.active_write_version.clone(),
         }
     }
@@ -345,6 +257,7 @@ pub struct PeerNetwork {
     addr: String,
     pool: Pool,
     tls: Option<ClientTlsConfig>,
+    lookup: Lookup,
     active_write_version: WriteVersionSource,
 }
 
@@ -361,12 +274,14 @@ const CAPABILITY_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct PeerCapabilitySource {
     pool: Pool,
     tls: Option<ClientTlsConfig>,
+    lookup: Lookup,
 }
 
 impl PeerCapabilitySource {
     pub fn new(tls: Option<ClientTlsConfig>) -> Self {
         Self {
             pool: Arc::new(Mutex::new(HashMap::new())),
+            lookup: system_lookup(),
             tls,
         }
     }
@@ -388,6 +303,7 @@ impl tsoracle_driver_openraft::CapabilitySource for PeerCapabilitySource {
             addr: member.addr.clone(),
             pool: self.pool.clone(),
             tls: self.tls.clone(),
+            lookup: self.lookup.clone(),
             active_write_version: Arc::new(|| tsoracle_openraft_toolkit::BASELINE_WRITE_VERSION),
         };
         network
@@ -408,58 +324,6 @@ fn capabilities_response(active_write_version: u8) -> Vec<u8> {
 }
 
 impl PeerNetwork {
-    fn pool_key(&self) -> (NodeId, String) {
-        (self.target, self.addr.clone())
-    }
-
-    fn pooled(&self, dial: PeerDial) -> PooledDial {
-        PooledDial {
-            pool: self.pool.clone(),
-            key: self.pool_key(),
-            dial,
-        }
-    }
-
-    /// Return the pooled client of a complete dial, if there is one.
-    async fn connected(&self) -> Option<(PooledDial, PeerClient)> {
-        let dial = self.pool.lock().await.get(&self.pool_key())?.clone();
-        let entry = self.pooled(dial);
-        let client = entry.client()?;
-        Some((entry, client))
-    }
-
-    /// Return a cached (or freshly connected) tonic client to the target, with
-    /// its pool entry.
-    ///
-    /// The caller sets the time that it can wait. Concurrent calls share one
-    /// dial, and the pool lock is not held while it runs. If a dial that a
-    /// different call started fails, this call dials again, because the failed
-    /// dial can have resolved the name before the peer got its present address.
-    async fn client(&self) -> Result<(PooledDial, PeerClient), RPCError<TypeConfig>> {
-        loop {
-            let (current, joined) = {
-                let mut pool = self.pool.lock().await;
-                match pool.get(&self.pool_key()) {
-                    Some(current) => (current.clone(), true),
-                    None => {
-                        let new = dial(self.addr.clone(), self.tls.clone()).boxed().shared();
-                        pool.insert(self.pool_key(), new.clone());
-                        (new, false)
-                    }
-                }
-            };
-            let entry = self.pooled(current);
-            let error = match entry.dial.clone().await {
-                Ok(client) => return Ok((entry, client)),
-                Err(error) => error,
-            };
-            entry.evict().await;
-            if !joined {
-                return Err(RPCError::Unreachable(error));
-            }
-        }
-    }
-
     /// Run one unary RPC to the target, with the dial inside `deadline`.
     async fn unary<Rpc>(
         &self,
@@ -594,7 +458,7 @@ impl RaftNetworkV2<TypeConfig> for PeerNetwork {
     /// followed by `ceil(data.len() / SNAPSHOT_CHUNK_SIZE)` `data` chunks.
     /// An empty data buffer is permitted and results in zero `data` chunks.
     ///
-    /// Limits: the dial gets [`PEER_DIAL_TIMEOUT`] and the send gets
+    /// Limits: the dial gets [`SNAPSHOT_DIAL_TIMEOUT`] and the send gets
     /// [`SNAPSHOT_SEND_TIMEOUT`]. The TTL in `_option` is not used: it is
     /// openraft's `install_snapshot_timeout`, whose default of 200 ms is too
     /// short for a snapshot of [`MAX_SNAPSHOT_BYTES`].
@@ -639,9 +503,9 @@ impl RaftNetworkV2<TypeConfig> for PeerNetwork {
         let outbound = futures::stream::iter(std::iter::once(header_chunk).chain(data_chunks));
 
         let send = async {
-            let (entry, mut client) = timeout(PEER_DIAL_TIMEOUT, self.client())
+            let (entry, mut client) = timeout(SNAPSHOT_DIAL_TIMEOUT, self.client())
                 .await
-                .map_err(|_elapsed| timed_out("peer dial", PEER_DIAL_TIMEOUT))??;
+                .map_err(|_elapsed| timed_out("peer dial", SNAPSHOT_DIAL_TIMEOUT))??;
             match timeout(SNAPSHOT_SEND_TIMEOUT, client.snapshot(outbound)).await {
                 Ok(Ok(reply)) => Ok(reply.into_inner()),
                 Ok(Err(status)) => {
@@ -1073,6 +937,7 @@ mod tls_tests {
             target: 2,
             addr: addr.to_string(),
             pool: Arc::new(Mutex::new(HashMap::new())),
+            lookup: system_lookup(),
             tls,
             active_write_version: Arc::new(|| tsoracle_openraft_toolkit::BASELINE_WRITE_VERSION),
         }
@@ -1169,10 +1034,12 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    use futures::FutureExt;
     use openraft::Vote;
     use openraft::type_config::alias::SnapshotMetaOf;
     use tokio::sync::Mutex;
 
+    use super::peer_dial::{PeerDial, PeerDials};
     use super::*;
 
     #[tokio::test]
@@ -1196,7 +1063,11 @@ mod tests {
             dial: new_dial(),
         };
         let mut guard = pool.lock().await;
-        guard.insert(entry.key.clone(), entry.dial.clone());
+        let peer = guard
+            .entry(entry.key.clone())
+            .or_insert_with(PeerDials::new);
+        peer.add(entry.dial.clone());
+        drop(guard);
         entry
     }
 
@@ -1217,7 +1088,8 @@ mod tests {
         let old = insert(&pool, 1, "a:1").await;
         let new = insert(&pool, 1, "a:1").await;
         old.evict().await;
-        assert!(pool.lock().await[&new.key].ptr_eq(&new.dial));
+        assert!(!pool.lock().await[&new.key].holds(&old.dial));
+        assert!(pool.lock().await[&new.key].holds(&new.dial));
         new.evict().await;
         assert!(pool.lock().await.is_empty());
     }
@@ -1290,6 +1162,7 @@ mod tests {
             target: 1,
             addr: addr.to_string(),
             pool: Arc::new(Mutex::new(HashMap::new())),
+            lookup: system_lookup(),
             tls: None,
             active_write_version: Arc::new(|| BASELINE_WRITE_VERSION),
         };
@@ -1541,6 +1414,7 @@ mod tests {
             target: 1,
             addr: addr.to_string(),
             pool: Arc::new(Mutex::new(HashMap::new())),
+            lookup: system_lookup(),
             tls: None,
             active_write_version: version_source,
         };

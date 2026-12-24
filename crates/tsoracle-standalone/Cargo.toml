@@ -16,6 +16,7 @@ openraft = [
     "dep:tsoracle-driver-openraft", "dep:tsoracle-openraft-toolkit",
     "dep:openraft", "dep:openraft-legacy", "dep:rocksdb", "dep:tonic", "dep:tonic-prost",
     "dep:prost", "dep:postcard", "dep:tokio-stream", "dep:futures",
+    "dep:hyper-util",
     "tonic/tls-aws-lc",
 ]
 paxos    = [
@@ -55,6 +56,9 @@ openraft-legacy = { workspace = true, optional = true }
 tokio-stream = { workspace = true, optional = true, features = ["net"] }
 async-trait  = { workspace = true }
 futures      = { workspace = true, optional = true }
+# The connector of the peer transport: `tonic` limits TCP and TLS together only for a connector
+# that its caller gives. `tonic` already uses this crate with these features.
+hyper-util   = { version = "0.1", features = ["client-legacy", "tokio"], optional = true }
 
 # paxos
 tsoracle-driver-paxos  = { path = "../tsoracle-driver-paxos", version = "2.0.6", optional = true }
