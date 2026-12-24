@@ -786,60 +786,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "example-paxos-embedded"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "omnipaxos",
- "parking_lot",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "tsoracle-consensus",
- "tsoracle-core",
- "tsoracle-driver-paxos",
- "tsoracle-paxos-toolkit",
- "tsoracle-server",
-]
-
-[[package]]
-name = "example-paxos-piggyback"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "futures",
- "omnipaxos",
- "parking_lot",
- "postcard",
- "serde",
- "thiserror",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "tsoracle-client",
- "tsoracle-consensus",
- "tsoracle-core",
- "tsoracle-driver-paxos",
- "tsoracle-paxos-toolkit",
- "tsoracle-server",
-]
-
-[[package]]
-name = "example-paxos-standalone"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "clap",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "tsoracle-server",
- "tsoracle-standalone",
-]
-
-[[package]]
 name = "example-tls-mtls"
 version = "1.0.0"
 dependencies = [
@@ -1673,26 +1619,6 @@ checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
  "libm",
-]
-
-[[package]]
-name = "omnipaxos"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8b6871f667e9a1045996d5a42d8fec5c8b9aaac66ba22ccb9664707a86524bf"
-dependencies = [
- "omnipaxos_macros",
- "serde",
-]
-
-[[package]]
-name = "omnipaxos_macros"
-version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a89202e33e5b69cf15a16070842905fbdbf48e05e5cba9fd2fda2abffdf3013"
-dependencies = [
- "quote",
- "syn 2.0.117",
 ]
 
 [[package]]
@@ -2575,7 +2501,6 @@ dependencies = [
  "humantime",
  "humantime-serde",
  "nix",
- "omnipaxos",
  "openraft",
  "parking_lot",
  "rand 0.9.4",
@@ -2591,9 +2516,7 @@ dependencies = [
  "tsoracle-consensus",
  "tsoracle-core",
  "tsoracle-driver-openraft",
- "tsoracle-driver-paxos",
  "tsoracle-openraft-toolkit",
- "tsoracle-paxos-toolkit",
  "tsoracle-server",
 ]
 
@@ -2956,7 +2879,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tsoracle"
-version = "2.4.1"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2984,9 +2907,11 @@ dependencies = [
 
 [[package]]
 name = "tsoracle-client"
-version = "1.3.5"
+version = "1.3.6"
 dependencies = [
  "futures",
+ "http",
+ "http-body",
  "metrics",
  "metrics-util 0.19.1",
  "parking_lot",
@@ -2996,6 +2921,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tonic",
+ "tower-service",
  "tracing",
  "tracing-subscriber",
  "tsoracle-core",
@@ -3084,34 +3010,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tsoracle-driver-paxos"
-version = "2.0.6"
-dependencies = [
- "anyhow",
- "async-trait",
- "futures",
- "metrics",
- "metrics-util 0.19.1",
- "omnipaxos",
- "parking_lot",
- "postcard",
- "proptest",
- "rocksdb",
- "serde",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-stream",
- "tracing",
- "tracing-subscriber",
- "tsoracle-consensus",
- "tsoracle-core",
- "tsoracle-failpoint",
- "tsoracle-paxos-toolkit",
- "tsoracle-yieldpoint",
-]
-
-[[package]]
 name = "tsoracle-failpoint"
 version = "1.0.0"
 dependencies = [
@@ -3135,29 +3033,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tsoracle-codec",
- "tsoracle-failpoint",
-]
-
-[[package]]
-name = "tsoracle-paxos-toolkit"
-version = "1.0.7"
-dependencies = [
- "async-trait",
- "futures",
- "metrics",
- "metrics-util 0.19.1",
- "omnipaxos",
- "parking_lot",
- "rocksdb",
- "serde",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-stream",
- "tracing",
- "tsoracle-codec",
- "tsoracle-consensus",
- "tsoracle-core",
  "tsoracle-failpoint",
 ]
 
@@ -3222,10 +3097,8 @@ dependencies = [
  "async-trait",
  "futures",
  "hyper-util",
- "omnipaxos",
  "openraft",
  "openraft-legacy",
- "parking_lot",
  "postcard",
  "prost",
  "rcgen",
@@ -3244,9 +3117,7 @@ dependencies = [
  "tsoracle-core",
  "tsoracle-driver-file",
  "tsoracle-driver-openraft",
- "tsoracle-driver-paxos",
  "tsoracle-openraft-toolkit",
- "tsoracle-paxos-toolkit",
  "tsoracle-server",
 ]
 
@@ -3256,13 +3127,18 @@ version = "1.0.0"
 dependencies = [
  "async-trait",
  "futures",
+ "h2",
+ "hyper-util",
  "metrics",
  "metrics-util 0.19.1",
+ "proptest",
+ "prost",
  "rcgen",
  "tempfile",
  "tokio",
  "tokio-stream",
  "tonic",
+ "tower",
  "tsoracle-client",
  "tsoracle-consensus",
  "tsoracle-core",

@@ -88,7 +88,7 @@ A useful gut check: if a missing number would be a *bug* (a skipped invoice, a h
 
 `get_seq` is not a separate system bolted on. It rides the exact machinery the [how-it-works summary](/how-it-works/) describes for `get_ts`: a single leader serves the call, the advance is fsync'd to disk before any ordinal leaves the process, and in a replicated cluster the advance is committed through the consensus log before the leader replies. The durability proof (the fsync) and the failover proof (the consensus commit) are the same two guarantees that keep timestamps from rewinding — they keep the per-key counter from rewinding too. A new leader after a failover only ever hands out ordinals above the last committed advance, which is precisely why an ordinal is never reused.
 
-Sequence support is a property of the consensus driver. The file driver and the openraft (raft-replicated) driver implement it today; the OmniPaxos driver is on the roadmap. A driver that does not yet support dense sequences answers `get_seq` with `UNIMPLEMENTED` — an honest, diagnosable signal at the first call, never a timestamp-style error in disguise. If you are running the file or openraft driver, `get_seq` is ready; if you are on OmniPaxos, `get_ts` is unaffected and dense support is coming.
+Sequence support is a property of the consensus driver. The file driver and the openraft (raft-replicated) driver implement it today. A driver that does not yet support dense sequences answers `get_seq` with `UNIMPLEMENTED` — an honest, diagnosable signal at the first call, never a timestamp-style error in disguise. If you are running the file or openraft driver, `get_seq` is ready; if your own driver does not support it, `get_ts` is unaffected.
 
 ## Closing
 

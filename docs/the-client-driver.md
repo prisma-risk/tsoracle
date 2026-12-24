@@ -93,6 +93,8 @@ sequenceDiagram
     Driver-->>CallerC: t3
 ```
 
+The deadline of a caller does not depend on the batch that serves it. Each waiter carries the time at which its caller started the call, and it leaves with an error when `RetryPolicy::overall_deadline` ends for it, also when it was in the queue behind another batch. The requests of a batch stop at the deadline of its youngest waiter. A caller that arrives while the batch runs is in the next batch and does not change this deadline.
+
 Three regimes follow:
 
 | Caller concurrency        | Steady-state batch B | Throughput      | Per-request latency |

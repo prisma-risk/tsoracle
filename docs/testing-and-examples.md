@@ -1,6 +1,6 @@
 # Testing and Examples
 
-Nine runnable example crates live under `examples/`, each illustrating a different layer of the stack, plus a survey of the test patterns the workspace uses. The examples are self-contained crates; build any of them with `cargo run -p example-<name>`. This page gives the orientation; each example README carries the copy-paste quickstart for that crate.
+Six runnable example crates live under `examples/`, each illustrating a different layer of the stack, plus a survey of the test patterns the workspace uses. The examples are self-contained crates; build any of them with `cargo run -p example-<name>`. This page gives the orientation; each example README carries the copy-paste quickstart for that crate.
 
 ## Embedded-server example
 
@@ -71,26 +71,6 @@ pub enum HostCommand {
 
 Your apply path enforces TSO monotonicity (`max(prev, target)`) in a field next to your KV map; your snapshot carries both halves; your `OpenraftHighWaterHost` impl wraps `HighWaterCommand::Advance(AdvancePayload { at_least })` in `HostCommand::Tso` when submitting. See [`docs/consensus-integration.md`](consensus-integration.md#openrafthighwaterhost-trait) for the trait contract and the [example's README](https://github.com/prisma-risk/tsoracle/tree/main/examples/openraft-piggyback) for the walkthrough.
 
-## Paxos examples
-
-`examples/paxos-standalone/` is the OmniPaxos counterpart to `openraft-standalone`: three processes, tonic peer transport through `tsoracle-standalone`, RocksDB-backed storage, and follower redirects via `LeaderHint`.
-
-```bash
-examples/paxos-standalone/scripts/run.sh
-```
-
-`examples/paxos-piggyback/` is the OmniPaxos counterpart to `openraft-piggyback`: a single-binary, in-process demo where host KV commands and TSO high-water commands share one Paxos log. The same `run_demo()` function backs the README quickstart and the example's smoke test.
-
-```bash
-cargo run -p example-paxos-piggyback
-```
-
-`examples/paxos-embedded/` shows the closest OmniPaxos shape to `embedded-server`. OmniPaxos needs a quorum, so the example runs all three Paxos nodes inside one process over the toolkit's `MemNetwork` and exposes three tsoracle gRPC endpoints.
-
-```bash
-cargo run -p example-paxos-embedded
-```
-
 ## Metrics and TLS examples
 
 `examples/metrics-prometheus/` installs `metrics-exporter-prometheus` before building the server, drives background load, and exposes `/metrics` on a separate scrape port.
@@ -116,7 +96,7 @@ tsoracle's tests are organized along the same layering as the code:
 - **`tsoracle-client/tests/freshness.rs`** — explicit test of the [freshness invariant](getting-started.md#the-freshness-invariant): concurrent waiters never receive timestamps allocated before they entered the driver.
 - **`tsoracle-bin/tests/smoke.rs`** — black-box test of the `tsoracle` CLI: spawn the binary, send a `GetTs`, check the response, terminate.
 - **`crates/{tsoracle-driver-file, tsoracle-server}/tests/failpoints.rs`** — fault-injection tests gated by each crate's `failpoints` Cargo feature. Inject panics, sleeps, and typed-error returns at named sites in `write_record`, the leader-watch fence, and the service path; assert the observable invariants on reopen / on the `JoinHandle` / on client-visible RPC behavior. See [Failpoint Testing](failpoint-testing.md) for the feature-gating model, the eight current sites, the wrapper macro shape, and contributor guidance for adding new sites.
-- **`crates/tsoracle-driver-paxos/tests/standalone_shutdown.rs`** — async yield-point test gated by the `yieldpoints` Cargo feature. Pins the apply task at a named site in production code so the test can race `StandaloneHost::stop` against the apply loop's `select!` deterministically. The mechanism is a `tokio::sync::Notify` per yield point — async on purpose, because a sync `fail`-crate `pause` action would block a tokio worker thread and wedge the timer driver. See [Yield-point Testing](yieldpoint-testing.md) for the macro shape, the naming convention, and when to reach for yield points over failpoints.
+- **`crates/tsoracle-server/tests/fence_yieldpoint.rs`** — async yield-point test gated by the `yieldpoints` Cargo feature. Pins the leader-watch fence at a named site in production code so the test can check the parked state and then release it deterministically. The mechanism is a `tokio::sync::Notify` per yield point — async on purpose, because a sync `fail`-crate `pause` action would block a tokio worker thread and wedge the timer driver. See [Yield-point Testing](yieldpoint-testing.md) for the macro shape, the naming convention, and when to reach for yield points over failpoints.
 - **`benchmarks/stress` (peer crate, not in `crates/`)** — the stress + chaos harness. Drives load against a tsoracle topology (mem, raft, or process) while a programmable nemesis injects faults; asserts global monotonicity, batch ordering, fence freshness, and liveness in real time. Run it locally with `cargo run -p stress -- run --topology mem --scenario killer-loop --duration 30s`. See [Stress testing](stress-testing.md) for the full reference.
 
 The `test-fakes` feature on `tsoracle-server` is the linchpin: it exposes `InMemoryDriver` (which would otherwise be `pub(crate)`), letting integration tests in dependent crates exercise leader transitions on a real tonic-mounted server without needing a real consensus library. The [failover-demo example](#failover-demo-example) uses the same affordance as a pedagogy tool.

@@ -37,6 +37,7 @@ use tokio::time::{Instant, sleep_until};
 use tsoracle_core::Timestamp;
 
 use crate::MAX_TIMESTAMPS_PER_RPC;
+use crate::caller_deadline::CallerDeadline;
 use crate::error::ClientError;
 use crate::response::TimestampRange;
 
@@ -62,6 +63,9 @@ const QUEUE_CAPACITY: usize = 4096;
 
 pub(crate) struct Waiter {
     pub count: u32,
+    /// Start of the call. The deadline of the caller counts from here, and so does the flush
+    /// interval of the batch that this waiter opens.
+    pub arrived: Instant,
     pub respond: oneshot::Sender<Result<Vec<Timestamp>, ClientError>>,
 }
 
@@ -69,8 +73,9 @@ pub(crate) struct Driver {
     tx: mpsc::Sender<Waiter>,
 }
 
+/// Requests this many timestamps, and stops the attempts at this deadline.
 type RpcFn = Arc<
-    dyn Fn(u32) -> futures::future::BoxFuture<'static, Result<TimestampRange, ClientError>>
+    dyn Fn(u32, Instant) -> futures::future::BoxFuture<'static, Result<TimestampRange, ClientError>>
         + Send
         + Sync,
 >;
@@ -83,9 +88,13 @@ type RpcFn = Arc<
 type BatchHandle = tokio::task::JoinHandle<()>;
 
 impl Driver {
-    pub fn spawn<F>(rpc: F, flush_interval: Duration) -> Self
+    pub fn spawn<F>(rpc: F, flush_interval: Duration, deadline: CallerDeadline) -> Self
     where
-        F: Fn(u32) -> futures::future::BoxFuture<'static, Result<TimestampRange, ClientError>>
+        F: Fn(
+                u32,
+                Instant,
+            )
+                -> futures::future::BoxFuture<'static, Result<TimestampRange, ClientError>>
             + Send
             + Sync
             + 'static,
@@ -96,12 +105,15 @@ impl Driver {
         // (a non-critical-path file) because it emits an info-or-higher
         // death-rattle log on panic; that log severity is banned from
         // this file by the `#[PerformanceCriticalPath]` rules.
-        let handle = tokio::spawn(driver_task(Arc::new(rpc), rx, flush_interval));
+        let handle = tokio::spawn(driver_task(Arc::new(rpc), rx, flush_interval, deadline));
         tokio::spawn(crate::driver_supervisor::observe_driver_handle(handle));
         Driver { tx }
     }
 
     pub async fn request(&self, count: u32) -> Result<Vec<Timestamp>, ClientError> {
+        // The only clock read for this caller. It comes before the send, because a full driver can
+        // hold the caller there.
+        let arrived = Instant::now();
         let (resp_tx, resp_rx) = oneshot::channel();
         // SendError here means the driver task's `Receiver` is gone —
         // either the driver panicked (the observer in
@@ -112,6 +124,7 @@ impl Driver {
         self.tx
             .send(Waiter {
                 count,
+                arrived,
                 respond: resp_tx,
             })
             .await
@@ -123,9 +136,15 @@ impl Driver {
     }
 }
 
-async fn driver_task(rpc: RpcFn, mut rx: mpsc::Receiver<Waiter>, flush_interval: Duration) {
+async fn driver_task(
+    rpc: RpcFn,
+    mut rx: mpsc::Receiver<Waiter>,
+    flush_interval: Duration,
+    deadline: CallerDeadline,
+) {
+    let flush_interval = deadline.flush_interval(flush_interval);
+    let deadline = Arc::new(deadline);
     let mut queue: VecDeque<Waiter> = VecDeque::new();
-    let mut first_arrival: Option<Instant> = None;
     let mut in_flight: Option<BatchHandle> = None;
 
     loop {
@@ -159,7 +178,7 @@ async fn driver_task(rpc: RpcFn, mut rx: mpsc::Receiver<Waiter>, flush_interval:
                 }
                 next = rx.recv(), if queue.len() < QUEUE_CAPACITY / 2 => {
                     match next {
-                        Some(w) => enqueue(&mut queue, &mut first_arrival, w),
+                        Some(w) => enqueue(&mut queue, w),
                         None => return,
                     }
                 }
@@ -167,34 +186,31 @@ async fn driver_task(rpc: RpcFn, mut rx: mpsc::Receiver<Waiter>, flush_interval:
         } else {
             if queue.is_empty() {
                 match rx.recv().await {
-                    Some(w) => enqueue(&mut queue, &mut first_arrival, w),
+                    Some(w) => enqueue(&mut queue, w),
                     None => return,
                 }
             }
-            // `first_arrival` is `Some` whenever the queue is non-empty —
-            // `enqueue` sets it on every appended waiter, and the
-            // `queue.is_empty()` branch above guarantees one was accepted. The
-            // `if let` keeps that invariant explicit: if a future refactor
-            // breaks it, the driver skips the wait and falls through to the
-            // empty-`chunk_queue` `continue` rather than panicking.
+            // The branch above guarantees a waiter. The `if let` keeps that
+            // invariant explicit: if a future refactor breaks it, the driver
+            // skips the wait and falls through to the empty-`chunk_queue`
+            // `continue` rather than panicking.
             if flush_interval > Duration::ZERO
-                && let Some(first) = first_arrival
+                && let Some(first) = queue.front()
             {
-                let deadline = first + flush_interval;
+                let flush_at = first.arrived + flush_interval;
                 loop {
                     tokio::select! {
                         biased;
-                        _ = sleep_until(deadline) => break,
+                        _ = sleep_until(flush_at) => break,
                         next = rx.recv(), if queue.len() < QUEUE_CAPACITY / 2 => {
                             match next {
-                                Some(w) => enqueue(&mut queue, &mut first_arrival, w),
+                                Some(w) => enqueue(&mut queue, w),
                                 None => return,
                             }
                         }
                     }
                 }
             }
-            first_arrival = None;
 
             let chunks = chunk_queue(&mut queue);
             set_queue_depth_gauge(queue.len());
@@ -202,10 +218,11 @@ async fn driver_task(rpc: RpcFn, mut rx: mpsc::Receiver<Waiter>, flush_interval:
                 // Every waiter was rejected inline (oversize/zero counts).
                 continue;
             }
-            let rpc_fn = rpc.clone();
-            in_flight = Some(tokio::spawn(
-                async move { run_chunks(rpc_fn, chunks).await },
-            ));
+            in_flight = Some(tokio::spawn(run_chunks(
+                rpc.clone(),
+                chunks,
+                deadline.clone(),
+            )));
             set_in_flight_gauge(1);
         }
     }
@@ -260,27 +277,73 @@ fn chunk_queue(queue: &mut VecDeque<Waiter>) -> Vec<(u32, VecDeque<Waiter>)> {
 /// memory at one chunk's worth, even when a slow first chunk holds the
 /// batch open. The only state that crosses chunk boundaries is the
 /// `failed: Option<ClientError>` used for fail-fast.
-async fn run_chunks(rpc_fn: RpcFn, chunks: Vec<(u32, VecDeque<Waiter>)>) {
+///
+/// Each waiter leaves at its own deadline. The requests stop at the deadline of
+/// the last waiter of the batch, so an older waiter does not cut the time of a
+/// younger one. A caller that arrives after the start of the batch is not in it
+/// and changes nothing. The batch thus ends before the deadline of each waiter
+/// in the queue, and the queue needs no timer.
+async fn run_chunks(
+    rpc_fn: RpcFn,
+    chunks: Vec<(u32, VecDeque<Waiter>)>,
+    deadline: Arc<CallerDeadline>,
+) {
+    let Some(last) = chunks.last().and_then(|(_, waiters)| waiters.back()) else {
+        return;
+    };
+    let batch_deadline = deadline.of(last.arrived);
     let mut failed: Option<ClientError> = None;
-    for (count, mut waiters) in chunks {
-        let result = match &failed {
-            Some(e) => Err(clone_client_error(e)),
-            None => {
-                let result = rpc_fn(count).await;
-                if let Err(ref e) = result {
-                    failed = Some(clone_client_error(e));
+    for (mut count, mut waiters) in chunks {
+        if let Some(error) = &failed {
+            deliver(&mut waiters, Err(clone_client_error(error)), count);
+            continue;
+        }
+        // These waiters were possibly behind another batch or chunk until their deadline.
+        let all = waiters.len();
+        expire(&mut waiters, &deadline);
+        if waiters.len() < all {
+            count = waiters.iter().map(|waiter| waiter.count).sum();
+        }
+        if waiters.is_empty() {
+            continue;
+        }
+        let mut rpc = rpc_fn(count, batch_deadline);
+        // Each later chunk is younger, so the front of this chunk has the next deadline. The loop
+        // drops the request when no waiter is left for its answer.
+        while let Some(oldest) = waiters.front() {
+            tokio::select! {
+                biased;
+                result = &mut rpc => {
+                    if matches!(result, Err(ClientError::NoReachableEndpoints)) {
+                        // The deadline passed before the first attempt.
+                        expire(&mut waiters, &deadline);
+                    }
+                    if let Err(error) = &result {
+                        failed = Some(clone_client_error(error));
+                    }
+                    deliver(&mut waiters, result, count);
+                    break;
                 }
-                result
+                () = sleep_until(deadline.of(oldest.arrived)) => expire(&mut waiters, &deadline),
             }
-        };
-        deliver(&mut waiters, result, count);
+        }
     }
 }
 
-fn enqueue(queue: &mut VecDeque<Waiter>, first_arrival: &mut Option<Instant>, waiter: Waiter) {
-    if first_arrival.is_none() {
-        *first_arrival = Some(Instant::now());
+/// Answer each waiter whose deadline passed. `waiters` is in the order of arrival.
+fn expire(waiters: &mut VecDeque<Waiter>, deadline: &CallerDeadline) {
+    let now = Instant::now();
+    while waiters
+        .front()
+        .is_some_and(|oldest| deadline.of(oldest.arrived) <= now)
+        && let Some(waiter) = waiters.pop_front()
+    {
+        let error = deadline.error(waiter.arrived);
+        reply_to_waiter(waiter, Err(error));
     }
+}
+
+fn enqueue(queue: &mut VecDeque<Waiter>, waiter: Waiter) {
     queue.push_back(waiter);
     set_queue_depth_gauge(queue.len());
 }
@@ -340,7 +403,7 @@ fn record_abandoned_waiter() {
 /// responded with a different number of timestamps, every waiter in the
 /// chunk receives a protocol-violation error — silently slicing a short
 /// response would let waiters commit transactions with empty/non-fresh
-/// timestamps.
+/// timestamps. Timestamps of a waiter that left before the answer are dropped.
 fn deliver(
     waiters: &mut VecDeque<Waiter>,
     result: Result<TimestampRange, ClientError>,
@@ -418,10 +481,28 @@ fn clone_client_error(error: &ClientError) -> ClientError {
 }
 
 #[cfg(test)]
+mod shared_requests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use parking_lot::Mutex;
     use tsoracle_core::LOGICAL_MAX;
+
+    /// Longer than each test, so that no waiter leaves early.
+    fn long_deadline() -> CallerDeadline {
+        CallerDeadline::new(Duration::from_secs(3_600), Arc::default())
+    }
+
+    fn spawn_driver<F>(rpc: F, flush_interval: Duration) -> Driver
+    where
+        F: Fn(u32) -> futures::future::BoxFuture<'static, Result<TimestampRange, ClientError>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Driver::spawn(move |count, _| rpc(count), flush_interval, long_deadline())
+    }
 
     /// Stub RPC that records every `count` it was called with and returns
     /// exactly that many timestamps. Used to assert chunking shape.
@@ -447,7 +528,7 @@ mod tests {
     #[tokio::test]
     async fn coalesced_batch_above_per_rpc_cap_is_chunked() {
         let calls: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
-        let driver = Arc::new(Driver::spawn(
+        let driver = Arc::new(spawn_driver(
             recording_ok_rpc(calls.clone()),
             Duration::from_millis(50),
         ));
@@ -495,7 +576,7 @@ mod tests {
     #[tokio::test]
     async fn waiter_above_per_rpc_cap_gets_invalid_count() {
         let calls: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
-        let driver = Driver::spawn(recording_ok_rpc(calls), Duration::ZERO);
+        let driver = spawn_driver(recording_ok_rpc(calls), Duration::ZERO);
         let result = driver.request(LOGICAL_MAX + 2).await;
         assert!(
             matches!(result, Err(ClientError::InvalidCount(count)) if count == LOGICAL_MAX + 2),
@@ -512,7 +593,7 @@ mod tests {
     #[tokio::test]
     async fn oversize_waiter_does_not_poison_sibling_waiters() {
         let calls: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
-        let driver = Arc::new(Driver::spawn(
+        let driver = Arc::new(spawn_driver(
             recording_ok_rpc(calls),
             Duration::from_millis(50),
         ));
@@ -565,7 +646,7 @@ mod tests {
                 Ok(TimestampRange::new(1_000, 0, short))
             })
         };
-        let driver = Driver::spawn(rpc, Duration::ZERO);
+        let driver = spawn_driver(rpc, Duration::ZERO);
         let result = driver.request(5).await;
         assert!(
             matches!(result, Err(ClientError::Rpc(_))),
@@ -586,7 +667,7 @@ mod tests {
                 Ok(TimestampRange::new(1_000, 0, long))
             })
         };
-        let driver = Driver::spawn(rpc, Duration::ZERO);
+        let driver = spawn_driver(rpc, Duration::ZERO);
         let result = driver.request(5).await;
         assert!(
             matches!(result, Err(ClientError::Rpc(_))),
@@ -744,7 +825,7 @@ mod tests {
                 )))
             })
         };
-        let driver = Arc::new(Driver::spawn(rpc, Duration::from_millis(10)));
+        let driver = Arc::new(spawn_driver(rpc, Duration::from_millis(10)));
         // Four waiters of LOGICAL_MAX+1 each: total = 4 * (LOGICAL_MAX+1).
         // Coalescing produces a single batch, which is then split into 4
         // chunks (one per per-call cap). The first chunk's RPC errors, and
@@ -815,7 +896,7 @@ mod tests {
             })
         };
 
-        let driver = Arc::new(Driver::spawn(rpc, Duration::ZERO));
+        let driver = Arc::new(spawn_driver(rpc, Duration::ZERO));
 
         // Fire 2 * QUEUE_CAPACITY concurrent requests, comfortably above the
         // documented bound so that a missing gate produces a follow-up batch
@@ -883,7 +964,7 @@ mod tests {
             })
         };
 
-        let driver = Arc::new(Driver::spawn(rpc, Duration::from_millis(50)));
+        let driver = Arc::new(spawn_driver(rpc, Duration::from_millis(50)));
 
         // Two waiters each at the per-RPC cap force `chunk_queue` to emit
         // two single-waiter chunks.
@@ -935,7 +1016,7 @@ mod tests {
                 panic!("synthetic panic exercising driver supervision");
             })
         };
-        let driver = Driver::spawn(rpc, Duration::ZERO);
+        let driver = spawn_driver(rpc, Duration::ZERO);
         let result = driver.request(5).await;
         assert!(
             matches!(result, Err(ClientError::DriverGone)),
@@ -944,7 +1025,7 @@ mod tests {
     }
 
     /// `queue non-empty + flush_interval > 0` is the path where the driver
-    /// task computes a deadline from `first_arrival` and waits for siblings
+    /// task computes a deadline from the first arrival and waits for siblings
     /// up to that deadline before dispatching. A lone waiter that never gets
     /// siblings must still be served (no deadlock), and the dispatch must
     /// not happen before the deadline — otherwise the driver isn't actually
@@ -956,7 +1037,7 @@ mod tests {
     async fn lone_waiter_dispatches_after_flush_interval() {
         let calls: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
         let flush = Duration::from_millis(100);
-        let driver = Driver::spawn(recording_ok_rpc(calls.clone()), flush);
+        let driver = spawn_driver(recording_ok_rpc(calls.clone()), flush);
 
         let start = Instant::now();
         let timestamps = driver.request(5).await.expect("request must succeed");
@@ -1012,7 +1093,7 @@ mod tests {
                     .expect("tokio runtime must build");
                 runtime.block_on(async {
                     let calls: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
-                    let driver = Arc::new(Driver::spawn(
+                    let driver = Arc::new(spawn_driver(
                         recording_ok_rpc(calls.clone()),
                         Duration::from_micros(flush_micros),
                     ));
@@ -1102,6 +1183,14 @@ mod tests {
             0
         }
 
+        fn waiter(respond: oneshot::Sender<Result<Vec<Timestamp>, ClientError>>) -> Waiter {
+            Waiter {
+                count: 1,
+                arrived: Instant::now(),
+                respond,
+            }
+        }
+
         #[test]
         fn dropped_receiver_increments_counter() {
             let recorder = DebuggingRecorder::new();
@@ -1110,7 +1199,7 @@ mod tests {
                 let (respond, rx) = oneshot::channel();
                 // The caller gave up: its receiver is gone before delivery.
                 drop(rx);
-                reply_to_waiter(Waiter { count: 1, respond }, Ok(Vec::new()));
+                reply_to_waiter(waiter(respond), Ok(Vec::new()));
             });
             assert_eq!(
                 counter(&snapshotter.snapshot().into_vec(), METRIC),
@@ -1127,7 +1216,7 @@ mod tests {
                 // The receiver stays alive for the whole delivery, so the send
                 // succeeds and nothing is abandoned.
                 let (respond, _rx) = oneshot::channel();
-                reply_to_waiter(Waiter { count: 1, respond }, Ok(Vec::new()));
+                reply_to_waiter(waiter(respond), Ok(Vec::new()));
             });
             assert_eq!(
                 counter(&snapshotter.snapshot().into_vec(), METRIC),

@@ -55,10 +55,6 @@ jobs:
           - openraft_advance_dense_batch_decode
           - openraft_set_leases_decode
           - codec_roundtrip
-          - paxos_log_entry_decode
-          - paxos_snapshot_decode
-          - paxos_meta_ballot_decode
-          - paxos_codec_roundtrip
     steps:
       # cargo-fuzz compiles the whole dependency tree (rocksdb included) with
       # ASAN instrumentation, so the artifacts are large. Reclaim ~30 GB before

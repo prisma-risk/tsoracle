@@ -89,7 +89,7 @@ Per-driver recipes:
 
 - **openraft:** submit an `AdvanceDense { key, count, epoch }` entry through `Raft::client_write()`; the state-machine apply reads `start = counter[key]`, sets `counter[key] += count`, and returns `start`, keyed per `key`. Shipped in [#585](https://github.com/prisma-risk/tsoracle/pull/585).
 - **Single-node (file):** under the key's lock, read the counter, durably write `value + count` (write-then-rename + dir fsync), return the old value.
-- **paxos / others:** leave defaulted (`DenseUnsupported`) until the per-key advance can be threaded through the log; the server answers `GetSeq` with `UNIMPLEMENTED` in the meantime.
+- **Others:** leave defaulted (`DenseUnsupported`) until the per-key advance can be threaded through the log; the server answers `GetSeq` with `UNIMPLEMENTED` in the meantime.
 
 See [Driver Comparison → Dense gapless sequences](driver-comparison.md#dense-gapless-sequences-getseq) for the support matrix and [Interface Reference → GetSeq](interface-reference.md#rpc-getseq) for the wire contract.
 
@@ -104,25 +104,22 @@ This differs from dense sequences: `advance_dense` is a non-idempotent fetch-add
 
 Full-set replacement changes what fencing has to do in a replicated driver. `persist_high_water` can absorb a stale proposer at apply time with `max(prev, at_least)`, because a stale advance never lowers the high-water. A stale lease write has no such merge: a set projected before a leadership change can lack leases granted after it, and applying it would drop them from durable state. A replicated driver must therefore apply a lease write only when it commits under the `epoch` it was projected in, and return `ConsensusError::Fenced` otherwise. The server guards its side too: it projects the set under the same epoch check that guards its in-memory commit.
 
-The openraft driver replicates leases as a `SetLeases` log command carrying the full set and the raft term named by `epoch`. The state machine applies it only when the entry's own log id carries that term, and the set is part of the state-machine snapshot. Leases are a format feature there: they need write version 7, and `persist_leases` returns `ConsensusError::LeasesNotActivated` until the cluster activates it (see [Format Migration](format-migration-upgrade.md)). The paxos driver does not persist leases.
+The openraft driver replicates leases as a `SetLeases` log command carrying the full set and the raft term named by `epoch`. The state machine applies it only when the entry's own log id carries that term, and the set is part of the state-machine snapshot. Leases are a format feature there: they need write version 7, and `persist_leases` returns `ConsensusError::LeasesNotActivated` until the cluster activates it (see [Format Migration](format-migration-upgrade.md)).
 
 ## Choosing a driver
 
-Three driver crates ship in this repo, all on the same `ConsensusDriver` trait. They answer different operational questions.
+Two driver crates ship in this repo, both on the same `ConsensusDriver` trait. They answer different operational questions.
 
 | Driver | HA | Persistence durability | Partial-connectivity behavior |
 | --- | --- | --- | --- |
 | [`tsoracle-driver-file`](https://github.com/prisma-risk/tsoracle/tree/main/crates/tsoracle-driver-file) | No — single process, single binary. | File-backed; an `fsync` is taken on every high-water advance. | N/A (single node). |
 | [`tsoracle-driver-openraft`](https://github.com/prisma-risk/tsoracle/tree/main/crates/tsoracle-driver-openraft) | Yes — raft quorum (majority of N must be reachable). | Replicated log + state machine; durability tracks the replication factor. | Standard raft: any cut that leaves the leader without majority forces a re-election. Asymmetric partial connectivity can churn leadership repeatedly. |
-| [`tsoracle-driver-paxos`](https://github.com/prisma-risk/tsoracle/tree/main/crates/tsoracle-driver-paxos) | Yes — paxos quorum (majority of N). | Same replicated-log shape as openraft. | OmniPaxos's BLE election is more tolerant of asymmetric reachability — a leader still able to talk to some peers may retain leadership where a raft leader would step down. |
 
-**Pick the file driver** for single-node demos, embedded use, or when an outage of the timestamp oracle is acceptable. It's the slowest of the three under load (fsync-per-advance) but has zero operational overhead — no cluster to deploy.
+**Pick the file driver** for single-node demos, embedded use, or when an outage of the timestamp oracle is acceptable. It's the slower of the two under load (fsync-per-advance) but has zero operational overhead — no cluster to deploy.
 
 **Pick the openraft driver** when you need HA and your failure model is full partitions or process death. It's the most thoroughly exercised path in the existing examples and benchmarks; the worked example below documents the trait wiring.
 
-**Pick the paxos driver** when you need HA and your operational environment is prone to asymmetric reachability (cross-AZ links that drop one direction, half-broken NICs, byzantine middleboxes). OmniPaxos's BLE pays a small steady-state cost for richer election logic but degrades more gracefully under conditions that would churn a raft leader.
-
-All three drivers are interchangeable from the server's perspective — `tsoracle-server` accepts any `ConsensusDriver` impl, so swapping is a one-line change in your binary.
+Both drivers are interchangeable from the server's perspective — `tsoracle-server` accepts any `ConsensusDriver` impl, so swapping is a one-line change in your binary.
 
 ## Worked example: openraft
 

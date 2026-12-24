@@ -31,7 +31,11 @@ println!("got timestamp: {ts:?}");
 # }
 ```
 
-Pass every cluster endpoint you can — the client cycles through them on transport failure and follows `LeaderHint` redirects on `FAILED_PRECONDITION` responses to land on whichever node is currently leader.
+Pass every cluster endpoint you can — the client cycles through them on transport failure and follows `LeaderHint` redirects on `FAILED_PRECONDITION` responses to land on whichever node is currently leader. While the cluster elects a leader, the client waits and retries until `RetryPolicy::overall_deadline`.
+
+The deadline counts from the start of the call and is 10 seconds by default. A timestamp call that waits behind another request of the same client does not get more time. When no leader comes before the deadline, the call returns the "not leader" status of the servers. Set a shorter `overall_deadline` if your caller needs the error earlier.
+
+Upgrade the servers before the clients. With an older server, a new client can leave a hole in a sequence, and never a repeated value.
 
 ## TLS
 

@@ -20,7 +20,7 @@ As guidance, choose a TTL comfortably above your worst-case tsoracle failover wi
 
 ## Monitoring hooks
 
-`tsoracle-server`, `tsoracle-client`, and the OmniPaxos backend (`tsoracle-driver-paxos` / `tsoracle-paxos-toolkit`) emit signals through the [`metrics`](https://docs.rs/metrics) crate facade. Emission is gated behind the `metrics` Cargo feature on each crate (off by default so the dependency stays opt-in for embedders who do not want it); enabling the feature on `tsoracle-driver-paxos` also turns it on for the toolkit it depends on. The client additionally emits structured events through the [`tracing`](https://docs.rs/tracing) crate; `tracing` is on by default for `tsoracle-client` (matching `tsoracle-server`).
+`tsoracle-server` and `tsoracle-client` emit signals through the [`metrics`](https://docs.rs/metrics) crate facade. Emission is gated behind the `metrics` Cargo feature on each crate (off by default so the dependency stays opt-in for embedders who do not want it). The client additionally emits structured events through the [`tracing`](https://docs.rs/tracing) crate; `tracing` is on by default for `tsoracle-client` (matching `tsoracle-server`).
 
 **Server signals**
 
@@ -42,14 +42,6 @@ As guidance, choose a TTL comfortably above your worst-case tsoracle failover wi
 - `tsoracle.leader_transition.fence_transient_retries.total` — fence retried a transient consensus error during failover (counter)
 - `tsoracle.not_leader.total` — RPCs rejected with `NOT_LEADER` (counter)
 - `tsoracle.shutdown.watch_aborted.total` — a graceful shutdown had to forcibly abort the leader-watch task because it did not stop within `shutdown_grace`, almost always because a consensus-driver call (`load_high_water` / `persist_high_water`) was wedged; any non-zero value means a shutdown narrowly avoided a SIGKILL stall and warrants investigating driver latency (counter)
-
-**Paxos consensus signals** (emitted by `tsoracle-driver-paxos` / `tsoracle-paxos-toolkit` when their `metrics` feature is enabled)
-
-- `tsoracle.paxos.snapshot.total` — snapshot attempts triggered by the snapshot policy after a successful apply (counter)
-- `tsoracle.paxos.snapshot.failures.total` — snapshot attempts the OmniPaxos handle rejected (counter). Snapshot failure is non-fatal for liveness, so the success rate is `total - failures`; a sustained non-zero rate points at a degrading snapshot/compaction path.
-- `tsoracle.paxos.snapshot.last_index` — decided index of the last snapshot that succeeded (gauge). This should keep advancing under load; a stall while `snapshot.total` keeps climbing means snapshots are firing but failing.
-- `tsoracle.paxos.storage.async_write_failures.total{op}` — non-synced RocksDB storage writes that failed (counter). `op` is one of `set_decided_idx`, `set_compacted_idx`, `trim`, `set_snapshot`, `set_stopsign`. These writes are recoverable after a crash, so a failure is not immediately fatal, but a recurring rate signals disk pressure or storage faults that would otherwise stay hidden in logs.
-- `tsoracle.leadership_stream.rejected.total` — a `leadership_events()` subscription was refused because a live leadership stream was already held; the driver fails closed and returns an empty stream (counter). At most one server may consume a driver's leadership stream at a time, so a single transient bump is a benign concurrent-restart race. A *sustained* non-zero rate means the single-active lease is wedged — a server was torn down without dropping its stream (a leaked `WatchGuard` or detached watch task), leaving the node permanently `NotServing`; recover by restarting the process. The companion `tracing::error!` carries the `rejected_generation` and `active_generation` ids identifying the wedged holder.
 
 **Client signals**
 
@@ -102,7 +94,11 @@ The consensus driver owns the mapping from consensus leader identity to tsoracle
 
 ## Client retry behavior
 
-The client gives `FAILED_PRECONDITION` special handling: it parses the `tsoracle-leader-hint-bin` trailer (see [The leader-hint trailer](key-subsystems.md#the-leader-hint-trailer)) and moves the hinted leader to the front of the current retry worklist. Other gRPC errors, including `UNAVAILABLE` and `INTERNAL`, are recorded and the client continues through the configured endpoints once for that call. Configure `endpoints` with all known servers so cold-start works even when the cached leader is unreachable. Under `ClientBuilder::tls_config`, explicit `http://` leader-hint endpoints are dropped to prevent a contacted peer from downgrading the transport — emit hints with bare-host `host:port` (which the client rewrites to `https://` under TLS) or explicit `https://` only.
+The client gives `FAILED_PRECONDITION` special handling: it parses the `tsoracle-leader-hint-bin` trailer (see [The leader-hint trailer](key-subsystems.md#the-leader-hint-trailer)) and moves the hinted leader to the front of the current retry worklist. Other gRPC errors, including `UNAVAILABLE` and `INTERNAL`, are recorded and the client continues through the configured endpoints. When a server reports that no leader serves yet, the client waits with a growing backoff and asks the endpoints again until `RetryPolicy::overall_deadline`; else it asks each endpoint once for that call. Configure `endpoints` with all known servers so cold-start works even when the cached leader is unreachable. Under `ClientBuilder::tls_config`, explicit `http://` leader-hint endpoints are dropped to prevent a contacted peer from downgrading the transport — emit hints with bare-host `host:port` (which the client rewrites to `https://` under TLS) or explicit `https://` only.
+
+`RetryPolicy::overall_deadline` counts from the moment at which the caller starts the call. A `get_ts` caller that waits behind a request of other callers of the same client does not get more time. At its deadline, the caller gets the last status that shows a cluster without a leader (`FAILED_PRECONDITION`), or `DEADLINE_EXCEEDED` when no server reported that.
+
+**Upgrade order:** upgrade the servers before the clients. The openraft server of `tsoracle` 2.4.0 and older versions, and `tsoracle-driver-openraft` 2.4.1 and older versions, can answer "not leader" to a `GetSeq` or `GetSeqBatch` request after the advance entered the log. A client that waits for the next leader sends the request again. With an older server, a new client can thus leave a hole in a sequence, and never a repeated value. The timestamp calls do not depend on the order.
 
 ## TLS termination
 
@@ -116,7 +112,7 @@ The stock `tsoracle` CLI exposes `--peer-tls-{cert,key,ca}` for peer mTLS, `--ad
 
 ## Peer-port trust boundary
 
-`tsoracle serve openraft --raft-addr` and `tsoracle serve paxos --peer-listen` bind the consensus peer transport. The binary refuses a routable bind without peer TLS unless the operator explicitly sets `--allow-insecure-peer`:
+`tsoracle serve openraft --raft-addr` binds the consensus peer transport. The binary refuses a routable bind without peer TLS unless the operator explicitly sets `--allow-insecure-peer`:
 
 - **Loopback** (`127.0.0.0/8`, `::1/128`) — plaintext allowed. Intended for local-dev and same-pod sidecar callers.
 - **Routable** without `--peer-tls-{cert,key,ca}` — rejected at startup with `PeerInsecureRoutable` before the data directory is created.

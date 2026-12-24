@@ -483,6 +483,44 @@ impl OpenraftHighWaterHost for PiggybackHost {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use futures::stream;
+    use openraft::entry::RaftEntry;
+    use openraft::type_config::alias::EntryOf;
+
+    fn put(key: &str, value: &[u8]) -> HostCommand {
+        HostCommand::Kv(KvOp::Put {
+            key: key.to_string(),
+            value: value.to_vec(),
+        })
+    }
+
+    fn delete(key: &str) -> HostCommand {
+        HostCommand::Kv(KvOp::Delete {
+            key: key.to_string(),
+        })
+    }
+
+    fn advance(at_least: u64) -> HostCommand {
+        HostCommand::Tso(HighWaterCommand::Advance(AdvancePayload { at_least }))
+    }
+
+    /// Apply `commands` as one run of entries whose log indexes start at `first_index`.
+    async fn apply_all(
+        state_machine: &mut HostStateMachine,
+        first_index: u64,
+        commands: Vec<HostCommand>,
+    ) {
+        let entries = (first_index..).zip(commands).map(|(index, command)| {
+            let log_id = openraft::testing::log_id::<HostTypeConfig>(1, 1, index);
+            Ok((EntryOf::<HostTypeConfig>::new_normal(log_id, command), None))
+        });
+        state_machine
+            .apply(stream::iter(entries.collect::<Vec<_>>()))
+            .await
+            .expect("apply");
+    }
+
     #[test]
     fn host_peer_has_no_service_endpoint() {
         use tsoracle_driver_openraft::ServiceEndpoint;
@@ -490,5 +528,63 @@ mod tests {
             addr: "host-1:7000".to_string(),
         };
         assert_eq!(peer.service_endpoint(), None);
+    }
+
+    #[tokio::test]
+    async fn kv_writes_leave_high_water_untouched() {
+        let mut state_machine = HostStateMachine::new();
+        apply_all(
+            &mut state_machine,
+            1,
+            vec![advance(500), put("a", b"1"), put("b", b"2"), delete("a")],
+        )
+        .await;
+        assert_eq!(
+            state_machine.high_water().await,
+            500,
+            "Kv commands must not touch the high-water"
+        );
+        assert_eq!(
+            state_machine.kv_dump(),
+            BTreeMap::from([("b".to_string(), b"2".to_vec())]),
+        );
+    }
+
+    #[tokio::test]
+    async fn high_water_writes_leave_kv_untouched() {
+        let mut state_machine = HostStateMachine::new();
+        apply_all(&mut state_machine, 1, vec![put("a", b"original")]).await;
+        let kv_before = state_machine.kv_dump();
+        apply_all(
+            &mut state_machine,
+            2,
+            vec![advance(10), advance(20), advance(5)],
+        )
+        .await;
+        assert_eq!(
+            state_machine.kv_dump(),
+            kv_before,
+            "Tso commands must not touch the KV map"
+        );
+        assert_eq!(
+            state_machine.high_water().await,
+            20,
+            "an advance below the high-water must not lower it"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_carries_both_halves() {
+        let mut source = HostStateMachine::new();
+        apply_all(&mut source, 1, vec![put("a", b"1"), advance(99)]).await;
+        let Snapshot { meta, snapshot } = source.build_snapshot().await.expect("build snapshot");
+
+        let mut restored = HostStateMachine::new();
+        restored
+            .install_snapshot(&meta, snapshot)
+            .await
+            .expect("install snapshot");
+        assert_eq!(restored.kv_dump(), source.kv_dump());
+        assert_eq!(restored.high_water().await, 99);
     }
 }

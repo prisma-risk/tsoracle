@@ -4,9 +4,8 @@
 #   2. soak: zero final client errors + monotonicity across a graceful rollout
 #   3. sigkill-soak: monotonicity holds across a force-deleted leader pod
 #      (no graceful shutdown, no transfer_leader, no draining) — exercises the
-#      crash-recovery paths that #427 (barrier-seq durable seed) and #426
-#      (snapshot-publish TOCTOU) fixed, currently covered only by failpoint
-#      unit tests. See issue #485.
+#      crash-recovery path that #426 (snapshot-publish TOCTOU) fixed, currently
+#      covered only by failpoint unit tests. See issue #485.
 #   4. membership-soak: monotonicity + sub-0.5% error rate hold across a
 #      dynamic-membership churn (scale +1, add-learner, promote, remove a
 #      non-leader voter) driven by `tsoracle admin` over the loopback admin

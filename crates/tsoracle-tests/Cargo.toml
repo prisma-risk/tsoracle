@@ -42,7 +42,12 @@ tsoracle-standalone     = { path = "../tsoracle-standalone", default-features = 
 tempfile                = { workspace = true, optional = true }
 
 [dev-dependencies]
-rcgen = { workspace = true }
+h2         = "0.4"
+hyper-util = { version = "0.1", features = ["tokio"] }
+prost      = { workspace = true }
+proptest   = { workspace = true }
+rcgen      = { workspace = true }
+tower      = { version = "0.5", features = ["util"] }
 
 [[test]]
 name = "client_backpressure"
@@ -73,8 +78,28 @@ name              = "client_e2e_dst"
 required-features = ["dst"]
 
 [[test]]
+name              = "client_leaderless_dst"
+required-features = ["dst"]
+
+[[test]]
 name              = "client_freshness_dst"
 required-features = ["dst"]
+
+[[test]]
+name              = "client_waits_dst"
+required-features = ["dst"]
+
+[[test]]
+name              = "client_answers_dst"
+required-features = ["dst"]
+
+[[test]]
+name              = "client_counters_dst"
+required-features = ["dst", "metrics"]
+
+[[test]]
+name              = "client_tls_loss"
+required-features = ["dst", "tls-rustls"]
 
 [[test]]
 name              = "extension_stampede_dst"

@@ -4,7 +4,13 @@ All notable changes to this crate are documented in this file. The format is bas
 
 ## [Unreleased]
 
-## [2.4.1](https://github.com/prisma-risk/tsoracle/compare/tsoracle-v2.4.0...tsoracle-v2.4.1) - 2026-12-08
+## [3.0.0](https://github.com/prisma-risk/tsoracle/compare/tsoracle-v2.4.0...tsoracle-v3.0.0) - 2026-12-23
+
+Version 2.4.1 was not published.
+
+### Removed
+
+- [**breaking**] remove the paxos driver ([#776](https://github.com/prisma-risk/tsoracle/pull/776)). The `paxos` feature and the `serve paxos` command are removed. The container image and the Helm chart do not have the driver any more. `tsoracle` 2.4.0 is the last version with the driver, and it stays on crates.io. `tsoracle-driver-paxos` 2.0.6 and `tsoracle-paxos-toolkit` 1.0.7 also stay on crates.io, but they get no more releases. A paxos cluster cannot change in place to `openraft`: the new timestamps can be equal to or lower than the old ones. Read [the note for operators](https://github.com/prisma-risk/tsoracle/blob/main/docs/deployment.md#the-paxos-driver-is-removed) before you upgrade a paxos cluster.
 
 ### Other
 

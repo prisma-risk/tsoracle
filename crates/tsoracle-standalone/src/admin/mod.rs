@@ -22,7 +22,7 @@
 //
 
 //! Driver-agnostic membership-admin surface. The openraft impl lives in
-//! `admin::openraft`; paxos and file use [`UnsupportedAdmin`].
+//! `admin::openraft`; the file driver uses [`UnsupportedAdmin`].
 
 #[cfg(feature = "openraft")]
 pub(crate) mod openraft;
@@ -172,19 +172,18 @@ pub trait MembershipAdmin: Send + Sync {
     /// implementation runs the all-members capability gate, proposes the
     /// bump via raft, and reports the apply-keyed outcome. Returns
     /// `Unsupported` on drivers without zero-downtime format migration
-    /// (file, paxos).
+    /// (file).
     async fn activate_format(&self, target: u8) -> Result<(), AdminError>;
 
     /// Report every current member's format-version capabilities (read-only,
     /// answerable on any node). The openraft impl gathers tolerantly — an
     /// unreachable member is reported, not fatal. Drivers without the
-    /// format-migration surface (file, paxos) return `Unsupported`.
+    /// format-migration surface (file) return `Unsupported`.
     async fn report_capabilities(&self) -> Result<CapabilityReport, AdminError>;
 }
 
-/// Admin handle for drivers without runtime membership (file, and — in this
-/// sub-project — paxos). `list_members` reports a fixed view supplied at
-/// construction; every mutating op is `Unsupported`.
+/// Admin handle for drivers without runtime membership (file). `list_members` reports a fixed view
+/// supplied at construction; every mutating op is `Unsupported`.
 pub struct UnsupportedAdmin {
     view: MembershipView,
 }

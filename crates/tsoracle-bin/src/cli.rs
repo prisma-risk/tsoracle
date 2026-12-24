@@ -21,6 +21,7 @@
 //  limitations under the License.
 //
 
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -183,13 +184,17 @@ pub struct ActivateFormatArgs {
 }
 
 #[derive(Subcommand, Debug)]
+// The process parses this value one time at startup and matches it immediately, so the size
+// difference has no cost.
+#[allow(clippy::large_enum_variant)]
 pub enum ServeCmd {
     /// Single-node, fsync-durable file driver (default).
     File(FileArgs),
     /// HA via openraft (3+ node cluster).
     Openraft(OpenraftArgs),
-    /// HA via OmniPaxos (3+ node cluster).
-    Paxos(PaxosArgs),
+    /// Any other driver name. Kept as a variant so the refusal can name the drivers that exist.
+    #[command(external_subcommand)]
+    Unknown(Vec<OsString>),
 }
 
 /// Knobs shared by every serve subcommand; feed the bin's `Server`, not `DriverConfig`.
@@ -283,44 +288,6 @@ pub struct OpenraftArgs {
     /// PEM CA (operator-dedicated, NOT the peer CA) to verify connecting admin clients.
     #[arg(long)]
     pub admin_tls_ca: Option<std::path::PathBuf>,
-    /// PEM node certificate for the peer transport (enables peer mTLS; needs all three).
-    #[arg(long)]
-    pub peer_tls_cert: Option<std::path::PathBuf>,
-    /// PEM private key for `--peer-tls-cert`.
-    #[arg(long)]
-    pub peer_tls_key: Option<std::path::PathBuf>,
-    /// PEM CA (cluster-dedicated) to verify connecting peers.
-    #[arg(long)]
-    pub peer_tls_ca: Option<std::path::PathBuf>,
-    /// Opt out of the peer-listener secure-by-default guard. Allows
-    /// routable bind without --peer-tls-*. Matches the helm chart's
-    /// tls.allowInsecurePeer. Intended for single-host dev or
-    /// service-mesh-terminated mTLS only.
-    #[arg(long)]
-    pub allow_insecure_peer: bool,
-}
-
-#[derive(Parser, Debug, Clone)]
-pub struct PaxosArgs {
-    #[command(flatten)]
-    pub common: CommonServeArgs,
-    /// This node's OmniPaxos pid (unique across the cluster).
-    #[arg(long)]
-    pub node_id: u64,
-    /// Address to listen for paxos peer RPCs. Plaintext on loopback; routable bind requires --peer-tls-{cert,key,ca} or --allow-insecure-peer.
-    #[arg(long)]
-    pub peer_listen: SocketAddr,
-    /// Comma-separated `id=host:port` paxos peer addresses (required every start).
-    #[arg(long)]
-    pub peers: String,
-    /// Comma-separated `id=host:port` tsoracle service addresses for LeaderHint redirect.
-    #[arg(long)]
-    pub tso_peers: String,
-    /// Directory for the paxos log + meta.
-    #[arg(long)]
-    pub data_dir: PathBuf,
-    #[arg(long, value_parser = parse_duration, default_value = "20ms")]
-    pub tick_interval: Duration,
     /// PEM node certificate for the peer transport (enables peer mTLS; needs all three).
     #[arg(long)]
     pub peer_tls_cert: Option<std::path::PathBuf>,
