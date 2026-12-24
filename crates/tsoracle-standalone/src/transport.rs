@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
+use tsoracle_server::server_shutdown::{ServerTask, drain_server_task};
 
 /// One-per-node fail-fast signal. Any supervised transport-server task that
 /// exits unexpectedly trips it; the bin's run loop selects on
@@ -89,11 +90,16 @@ impl Default for FatalSignal {
     }
 }
 
-/// Owns a spawned peer-transport server and shuts it down cooperatively.
+/// Owns a spawned transport server and shuts it down cooperatively.
 /// The `file` driver has no peer transport, so it uses [`TransportHandle::noop`].
 pub struct TransportHandle {
     cancel: Option<oneshot::Sender<()>>,
-    join: Option<JoinHandle<()>>,
+    task: Option<TransportTask>,
+}
+
+enum TransportTask {
+    Direct(JoinHandle<()>),
+    Supervised(JoinHandle<()>),
 }
 
 impl TransportHandle {
@@ -101,7 +107,7 @@ impl TransportHandle {
     pub fn noop() -> Self {
         Self {
             cancel: None,
-            join: None,
+            task: None,
         }
     }
 
@@ -109,7 +115,7 @@ impl TransportHandle {
     pub fn new(cancel: oneshot::Sender<()>, join: JoinHandle<()>) -> Self {
         Self {
             cancel: Some(cancel),
-            join: Some(join),
+            task: Some(TransportTask::Direct(join)),
         }
     }
 
@@ -130,25 +136,38 @@ impl TransportHandle {
         E: std::fmt::Debug + Send + 'static,
     {
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let (server_stop_tx, server_stop_rx) = oneshot::channel::<()>();
         let stop_requested = Arc::new(AtomicBool::new(false));
         let stop_observed = stop_requested.clone();
         let shutdown: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
-            // Resolves on explicit cancel AND on handle drop (`RecvError`):
-            // both mean stop was requested, so a subsequent `Ok` is clean.
-            let _ = cancel_rx.await;
+            let _ = server_stop_rx.await;
             stop_observed.store(true, Ordering::Release);
         });
         // The server runs in its own task so a panic surfaces here as a
         // `JoinError` instead of killing the supervisor with it.
-        let server = tokio::spawn(serve(shutdown));
+        let mut server = ServerTask::spawn(serve(shutdown));
         let supervisor = tokio::spawn(async move {
-            match server.await {
-                Ok(Ok(())) if stop_requested.load(Ordering::Acquire) => {}
-                Ok(Ok(())) => {
+            let result = tokio::select! {
+                biased;
+                result = server.join() => result.map(Some),
+                request = cancel_rx => {
+                    // Dropping the handle requests a cooperative stop and detaches the supervisor.
+                    let _ = server_stop_tx.send(());
+                    if request.is_ok() {
+                        server.drain(component).await
+                    } else {
+                        server.join().await.map(Some)
+                    }
+                }
+            };
+            match result {
+                Ok(None) => {}
+                Ok(Some(Ok(()))) if stop_requested.load(Ordering::Acquire) => {}
+                Ok(Some(Ok(()))) => {
                     tracing::error!(component, "server exited without a shutdown request");
                     fatal.trip(component);
                 }
-                Ok(Err(err)) => {
+                Ok(Some(Err(err))) => {
                     tracing::error!(error = ?err, component, "server died");
                     fatal.trip(component);
                 }
@@ -158,20 +177,29 @@ impl TransportHandle {
                 }
             }
         });
-        Self::new(cancel_tx, supervisor)
+        Self {
+            cancel: Some(cancel_tx),
+            task: Some(TransportTask::Supervised(supervisor)),
+        }
     }
 
-    /// Signal the peer server to stop and wait for the task to finish.
+    /// Signal the server to stop. If it exceeds the grace period, abort it and wait for it to end.
     /// Idempotent: calling twice is harmless.
     pub async fn shutdown(&mut self) {
         if let Some(cancel) = self.cancel.take() {
             // Receiver dropped (task already gone) is fine.
             let _ = cancel.send(());
         }
-        if let Some(join) = self.join.take()
-            && let Err(err) = join.await
-        {
-            tracing::warn!(error = ?err, "peer transport task join error");
+        let result = match &mut self.task {
+            Some(TransportTask::Direct(task)) => drain_server_task(task, "transport server")
+                .await
+                .map(|_| ()),
+            Some(TransportTask::Supervised(task)) => task.await,
+            None => return,
+        };
+        self.task = None;
+        if let Err(err) = result {
+            tracing::error!(error = ?err, "transport task failed");
         }
     }
 }
@@ -323,6 +351,51 @@ mod tests {
             tokio::task::yield_now().await;
             assert_eq!(fatal.check(), None);
         }
+    }
+
+    #[cfg(feature = "openraft")]
+    #[tokio::test]
+    async fn shutdown_reaps_server_with_silent_client() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use tokio::io::AsyncReadExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        use crate::admin::{MembershipView, UnsupportedAdmin, service::serve_admin};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let admin = Arc::new(UnsupportedAdmin::new(MembershipView {
+            members: Vec::new(),
+            leader: None,
+        }));
+        let fatal = FatalSignal::new();
+        let (mut handle, addr) = serve_admin(admin, listener, None, fatal.clone())
+            .await
+            .unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        // Read a byte of the server's HTTP/2 settings to prove it accepted the socket.
+        // Leave the client preface unsent.
+        tokio::time::timeout(Duration::from_secs(2), client.read_u8())
+            .await
+            .unwrap()
+            .unwrap();
+
+        tokio::time::pause();
+        let stopping = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(6), handle.shutdown())
+            .await
+            .unwrap();
+        assert!(stopping.elapsed() >= Duration::from_secs(5));
+        handle.shutdown().await;
+        assert_eq!(fatal.check(), None);
+        TcpListener::bind(addr).await.unwrap();
+
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut Vec::new()))
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     /// End-to-end through real tonic: an incoming stream that errors kills

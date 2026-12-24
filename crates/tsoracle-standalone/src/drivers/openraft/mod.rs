@@ -41,6 +41,7 @@ use tsoracle_driver_openraft::{
 use tsoracle_openraft_toolkit::{
     ActiveWriteVersion, Flat, RocksdbLogStore, recover_active_write_version,
 };
+use tsoracle_server::server_shutdown::close_silent_on_drop;
 
 use crate::config::OpenraftConfig;
 use crate::error::StandaloneError;
@@ -311,7 +312,8 @@ async fn build_openraft_inner(
     let fatal = FatalSignal::new();
     let transport =
         TransportHandle::spawn_supervised("raft peer server", fatal.clone(), move |shutdown| {
-            router.serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
+            let incoming = close_silent_on_drop(TcpListenerStream::new(listener));
+            router.serve_with_incoming_shutdown(incoming, shutdown)
         });
 
     // Bootstrap once (after the peer server is listening).

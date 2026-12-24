@@ -50,10 +50,10 @@ pub(super) const PEER_SLOW_LOOKUP_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Hard limit of the lookups of one peer.
 ///
-/// - With the default glibc options, a `SERVFAIL` reply between two silent servers can make a
-///   lookup last 88 s with three search domains or 110 s with four. A truncated reply followed by
-///   a stalled TCP retry can leave the lookup blocked indefinitely. If no lookup ends, the limit
-///   comes after about 100 s of continuous dials.
+/// - **Not too small.** With the default glibc options, a `SERVFAIL` between two silent servers
+///   can make a lookup last 88 s with three search domains or 110 s with four. A truncated reply
+///   followed by a stalled TCP retry can leave the lookup blocked indefinitely. If no lookup
+///   ends, the limit comes after about 100 s of continuous dials.
 /// - **Not too large.** The runtime of the server has 512 blocking threads, the default of tokio,
 ///   and other work needs some of them. The raft calls and the capability query have a pool each.
 ///   A cluster of 7 nodes, more than the 3 or 5 that we recommend, thus uses at most

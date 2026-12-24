@@ -307,9 +307,12 @@ pub(crate) async fn serve_admin(
         })?;
     }
     let handle = crate::TransportHandle::spawn_supervised("admin server", fatal, move |shutdown| {
+        let incoming = tsoracle_server::server_shutdown::close_silent_on_drop(
+            TcpListenerStream::new(listener),
+        );
         builder
             .add_service(service)
-            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
+            .serve_with_incoming_shutdown(incoming, shutdown)
     });
     Ok((handle, bound))
 }

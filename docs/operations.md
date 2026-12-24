@@ -116,7 +116,9 @@ Each peer address and transport pool can start up to 24 concurrent lookups at th
 name lookups of a raft peer hang; a new one waits until an old one ends
 ```
 
-With the default glibc resolver settings, lookups can take 88 or 110 seconds when a server returns `SERVFAIL` and two other servers are silent. A truncated reply followed by a stalled TCP retry can leave a lookup blocked indefinitely. If all 40 lookups stay blocked, the peer can remain unreachable after DNS recovers. If the peer does not come back within 2 minutes after DNS recovers, restart the process that logged the warning. Start with a process that is not the leader.
+With the default glibc resolver settings, a `SERVFAIL` reply from a server between two silent servers can make lookups take 88 seconds with three search domains or 110 seconds with four. A truncated reply followed by a stalled TCP retry can leave a lookup blocked indefinitely. If all 40 lookups stay blocked, the peer can remain unreachable after DNS recovers. If the peer does not come back within 2 minutes after DNS recovers, restart the process that logged the warning. Start with a process that is not the leader.
+
+On shutdown, the peer, admin, and client gRPC servers each get 5 seconds to drain before their server task is aborted.
 
 ## Client retry behavior
 

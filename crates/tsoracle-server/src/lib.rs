@@ -42,6 +42,8 @@ mod serving_core;
 mod signal;
 
 pub mod docs;
+#[doc(hidden)]
+pub mod server_shutdown;
 
 pub use crate::reporter::Reporter;
 pub use bt::Bt;

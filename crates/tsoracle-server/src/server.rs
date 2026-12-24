@@ -39,6 +39,7 @@ use tsoracle_proto::v1::tso_service_server::TsoServiceServer;
 use crate::bt::Bt;
 use crate::clock::{Clock, SystemClock};
 use crate::leadership_gate::LeadershipGate;
+use crate::server_shutdown::{close_silent_on_drop, drain_within_grace};
 use crate::service::TsoServiceImpl;
 use crate::serving_core::ServingCore;
 
@@ -554,6 +555,9 @@ impl Server {
     /// Run the gRPC server until either the caller's `shutdown` fires or the
     /// leader-watch task terminates.
     ///
+    /// The server task gets five seconds to drain after either stop signal. Tonic can
+    /// finish established connections after this method returns while the runtime remains alive.
+    ///
     /// Three outcomes:
     /// 1. `shutdown` fires first → tonic drains in-flights and returns Ok.
     ///    The watch task is then stopped cooperatively, bounded by
@@ -562,7 +566,7 @@ impl Server {
     ///    is forfeited (the process is shutting down anyway).
     /// 2. Watch returns `Ok(Err(e))` → poisoned state is already published;
     ///    `cancel_tx` triggers tonic's graceful shutdown; in-flight `GetTs`
-    ///    calls whose `try_grant` already succeeded complete with the
+    ///    calls whose `try_grant` already succeeded can complete with the
     ///    timestamps they were allocated; new calls fail fast. Returns `Err(e)`
     ///    — the watch error wins even if the drain itself also errors (see
     ///    `combine_watch_and_drain`); a drain error is surfaced only when the
@@ -583,7 +587,7 @@ impl Server {
         let core = self.core.clone();
         let reporter = self.reporter.clone();
         let parts = self.into_router_parts()?;
-        let (combined_shutdown, cancel_tx) = combined_shutdown_with_cancel(shutdown);
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
 
         let mut tonic = TonicServer::builder();
         #[cfg(any(feature = "tls-rustls", feature = "tls-native"))]
@@ -592,7 +596,9 @@ impl Server {
         }
         let serve = tonic
             .add_routes(parts.routes)
-            .serve_with_shutdown(addr, combined_shutdown);
+            .serve_with_shutdown(addr, async {
+                let _ = cancel_rx.await;
+            });
 
         serve_inner(
             parts.cancel_tx,
@@ -600,6 +606,7 @@ impl Server {
             parts.heartbeat_cancel_tx,
             parts.heartbeat_handle,
             serve,
+            shutdown,
             cancel_tx,
             shutdown_grace,
             core,
@@ -617,14 +624,17 @@ impl Server {
     /// in. The listening socket is owned by the caller and passed here; tsoracle
     /// starts accepting on it immediately.
     ///
+    /// The server task gets five seconds to drain after either stop signal. Tonic can
+    /// finish established connections after this method returns while the runtime remains alive.
+    ///
     /// Three outcomes:
     /// 1. `shutdown` fires first → tonic drains in-flights and returns `Ok`.
-    ///    The watch handle is aborted; any error it had been about to return
-    ///    is forfeited (the process is shutting down anyway).
+    ///    The watch task then stops cooperatively, with an abort if it exceeds
+    ///    `shutdown_grace`.
     /// 2. Watch returns `Ok(Err(e))` → poisoned state is already published;
     ///    the caller-provided shutdown is cancelled internally so tonic begins
     ///    graceful shutdown; in-flight `GetTs` calls whose `try_grant` already
-    ///    succeeded complete with the timestamps they were allocated; new calls
+    ///    succeeded can complete with the timestamps they were allocated; new calls
     ///    fail fast. Returns `Err(e)` — the watch error wins even if the drain
     ///    itself also errors (see `combine_watch_and_drain`); a drain error is
     ///    surfaced only when the watch ended cleanly.
@@ -644,9 +654,9 @@ impl Server {
         let core = self.core.clone();
         let reporter = self.reporter.clone();
         let parts = self.into_router_parts()?;
-        let (combined_shutdown, cancel_tx) = combined_shutdown_with_cancel(shutdown);
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
 
-        let incoming = tonic::transport::server::TcpIncoming::from(listener);
+        let incoming = close_silent_on_drop(tonic::transport::server::TcpIncoming::from(listener));
 
         let mut tonic = TonicServer::builder();
         #[cfg(any(feature = "tls-rustls", feature = "tls-native"))]
@@ -655,7 +665,9 @@ impl Server {
         }
         let serve = tonic
             .add_routes(parts.routes)
-            .serve_with_incoming_shutdown(incoming, combined_shutdown);
+            .serve_with_incoming_shutdown(incoming, async {
+                let _ = cancel_rx.await;
+            });
 
         serve_inner(
             parts.cancel_tx,
@@ -663,6 +675,7 @@ impl Server {
             parts.heartbeat_cancel_tx,
             parts.heartbeat_handle,
             serve,
+            shutdown,
             cancel_tx,
             shutdown_grace,
             core,
@@ -820,29 +833,6 @@ impl Drop for WatchGuard {
     }
 }
 
-/// Merge the caller's `shutdown` future with an internal cancellation signal.
-///
-/// Both [`Server::serve_with_shutdown`] and [`Server::serve_with_listener`]
-/// need tonic to stop when EITHER the caller's `shutdown` fires OR the
-/// leader-watch task terminates (signalled by firing the returned
-/// `oneshot::Sender`). This builds that merged shutdown future and hands back
-/// the sender so [`serve_inner`] can trip it from the watch arm.
-fn combined_shutdown_with_cancel(
-    shutdown: impl Future<Output = ()> + Send + 'static,
-) -> (
-    impl Future<Output = ()> + Send + 'static,
-    tokio::sync::oneshot::Sender<()>,
-) {
-    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
-    let combined_shutdown = async move {
-        tokio::select! {
-            _ = shutdown => {}
-            _ = cancel_rx => {}
-        }
-    };
-    (combined_shutdown, cancel_tx)
-}
-
 /// Wait for the leader-watch task to stop cooperatively, but no longer than
 /// `grace`, then forcibly abort it if it is still running.
 ///
@@ -896,8 +886,8 @@ async fn await_watch_within_grace(
 /// and lives here so a future change need only be made once.
 ///
 /// `tonic_cancel_tx` is the cancellation half paired with the `serve_future`'s
-/// shutdown signal (see [`combined_shutdown_with_cancel`]); firing it begins
-/// tonic's graceful drain when the watch task terminates first. `watch_cancel_tx`
+/// shutdown signal. Firing it begins tonic's graceful drain when either the
+/// caller or the watch task requests shutdown. `watch_cancel_tx`
 /// is the leader-watch task's own cooperative-cancel sender (the same one a
 /// [`WatchGuard`] holds for embedders); dropping it stops the task. Taking the
 /// raw parts rather than a `WatchGuard` keeps this path free of the guard's
@@ -919,6 +909,7 @@ async fn serve_inner<S>(
     heartbeat_cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
     heartbeat_handle: Option<tokio::task::JoinHandle<()>>,
     serve_future: S,
+    shutdown: impl Future<Output = ()>,
     tonic_cancel_tx: tokio::sync::oneshot::Sender<()>,
     shutdown_grace: Duration,
     core: Arc<ServingCore>,
@@ -927,59 +918,43 @@ async fn serve_inner<S>(
 where
     S: Future<Output = Result<(), tonic::transport::Error>>,
 {
-    tokio::pin!(serve_future);
+    let (watch_result, serve_result) = {
+        // The serve future owns the listener. Drop it before cleaning up the watch and heartbeat.
+        tokio::pin!(serve_future, shutdown);
+        tokio::select! {
+            biased;
 
-    let outcome = tokio::select! {
-        // Bias toward the watch arm: if both are ready in the same poll
-        // (rare but possible — graceful shutdown completed in the same
-        // tick the watch returned), we want to surface the watch error
-        // rather than report a clean shutdown.
-        biased;
-
-        watch_result = &mut watch_handle => {
-            // Watch terminated. State is already poisoned (see watch
-            // task body in into_router). Trigger tonic drain, wait for
-            // it to finish, then report the watch's outcome — preferring
-            // it over any drain error, which surfaces only if the watch
-            // itself ended cleanly.
-            let _ = tonic_cancel_tx.send(());
-            let drain_result = serve_future.await;
-            combine_watch_and_drain(watch_result, drain_result)
-        }
-        serve_result = &mut serve_future => {
-            // User shutdown fired (or our cancel — but watch arm has
-            // `biased` priority, so reaching here means user shutdown).
-            // Prefer a cooperative stop: dropping the cancel sender resolves
-            // the task's cancel future so it stops at its next `select!`
-            // boundary, having published `NotServing` and never torn down
-            // mid-fence while holding `extension_gate.write()`. But a
-            // cooperative stop is only observed at those boundaries, never
-            // inside a fence attempt — a consensus-driver call that never
-            // returns (the trait places no latency bound) would park the task
-            // upstream of any cancel point and block process exit until a
-            // kubelet SIGKILL. `await_watch_within_grace` therefore bounds the
-            // wait by `shutdown_grace` and aborts the task if it overruns. The
-            // task's own outcome (a clean `Ok(())` on cooperative stop, a
-            // cancelled `JoinError` on abort) is discarded; the user-requested
-            // shutdown result wins.
-            //
-            // Close the serving gate synchronously first: dropping the sender
-            // only *requests* the stop, and a task aborted on grace expiry (or
-            // simply not yet rescheduled) may never reach its own `step_down`. So
-            // a `GetTs` arriving during the drain would still be admitted unless
-            // we close the gate here. `step_down` is idempotent with the watch
-            // task's own cooperative-cancel publish.
-            core.step_down(None, None);
-            drop(watch_cancel_tx);
-            let _ = await_watch_within_grace(&mut watch_handle, shutdown_grace, &reporter).await;
-            serve_result?;
-            Ok(())
+            watch_result = &mut watch_handle => {
+                let _ = tonic_cancel_tx.send(());
+                (Some(watch_result), drain_within_grace(serve_future, "client server").await)
+            }
+            serve_result = &mut serve_future => (None, Some(serve_result)),
+            () = &mut shutdown => {
+                let _ = tonic_cancel_tx.send(());
+                let drain = drain_within_grace(serve_future, "client server");
+                tokio::pin!(drain);
+                tokio::select! {
+                    biased;
+                    watch_result = &mut watch_handle => (Some(watch_result), drain.await),
+                    serve_result = &mut drain => (None, serve_result),
+                }
+            }
         }
     };
 
-    // Stop the heartbeat task on every exit path. Done after the watch reap so
-    // the watch-arm `combine_watch_and_drain` already saw the watch outcome,
-    // and the user-shutdown arm has finished its grace-bounded wait. Dropping
+    let serve_result = serve_result.unwrap_or(Ok(()));
+    let outcome = if let Some(watch_result) = watch_result {
+        combine_watch_and_drain(watch_result, serve_result)
+    } else {
+        // Close the gate before requesting watch cancellation. A watch aborted
+        // at grace expiry may never reach its own step_down.
+        core.step_down(None, None);
+        drop(watch_cancel_tx);
+        let _ = await_watch_within_grace(&mut watch_handle, shutdown_grace, &reporter).await;
+        serve_result.map_err(ServerError::from)
+    };
+
+    // Stop the heartbeat task on every exit path. Dropping
     // the cancel sender breaks the task's `tokio::select! { biased; cancel,
     // sleep }` loop on the next poll; if the task is wedged for any reason we
     // hard-abort on grace overrun. The task's outcome is observability only
@@ -1441,6 +1416,7 @@ mod tests {
             None, // heartbeat_cancel_tx — heartbeat disabled in this regression test
             None, // heartbeat_handle
             serve_future,
+            std::future::pending(),
             tonic_cancel_tx,
             Duration::from_millis(0),
             core.clone(),
