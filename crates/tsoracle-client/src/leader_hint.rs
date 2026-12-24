@@ -219,6 +219,57 @@ mod tests {
         }
     }
 
+    /// The hint that a real server sends while it knows no leader: the trailer is present and
+    /// names no endpoint. With or without an epoch it is the same answer as no trailer. Its epoch
+    /// must not move the cached epoch, because it does not say who leads that term.
+    #[test]
+    fn hint_without_an_endpoint_is_no_leader_yet_and_keeps_the_cache() {
+        const CACHED: u128 = 5;
+        for tls_required in [false, true] {
+            for hint_epoch in [None, Some(CACHED as u64 - 1), Some(CACHED as u64 + 2)] {
+                let pool = ChannelPool::new(
+                    vec!["a:1".into(), "b:1".into()],
+                    None,
+                    tls_required,
+                    RetryPolicy::default(),
+                );
+                pool.record_success("a:1", CACHED);
+                let status = make_status_with_hint(tsoracle_proto::v1::LeaderHint {
+                    leader_endpoint: None,
+                    leader_epoch: hint_epoch.map(|lo| tsoracle_proto::v1::EpochWire { hi: 0, lo }),
+                });
+                match classify_not_leader_hint(&pool, "b:1", status) {
+                    AttemptOutcome::NoLeaderYet(status) => {
+                        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+                        assert_eq!(status.message(), "not leader");
+                    }
+                    other => panic!(
+                        "a hint without an endpoint must be NoLeaderYet \
+                         (epoch {hint_epoch:?}, tls {tls_required}), got {other:?}"
+                    ),
+                }
+                assert_eq!(pool.cached_leader().as_deref(), Some("a:1"));
+
+                // Epoch 6 is behind the epoch 7 of the hint above, and it is ahead of the cache.
+                let named = make_status_with_hint(tsoracle_proto::v1::LeaderHint {
+                    leader_endpoint: Some("b:1".into()),
+                    leader_epoch: Some(tsoracle_proto::v1::EpochWire {
+                        hi: 0,
+                        lo: CACHED as u64 + 1,
+                    }),
+                });
+                assert!(
+                    matches!(
+                        classify_not_leader_hint(&pool, "a:1", named),
+                        AttemptOutcome::LeaderHint { .. }
+                    ),
+                    "an epoch without a leader must not block a later named leader \
+                     (epoch {hint_epoch:?}, tls {tls_required})",
+                );
+            }
+        }
+    }
+
     /// A trailer containing bytes that don't decode as a `LeaderHint`
     /// (here: 0xff repeated — never a valid protobuf prefix) must
     /// route to `HintUnusable { reason: Rejected }`, not panic, and must bump the

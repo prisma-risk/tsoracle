@@ -2188,6 +2188,39 @@ mod tests {
         );
     }
 
+    /// A malformed hint is a fault of the peer and not an election: `issue_seq_rpc` ends the call
+    /// after one pass.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn seq_malformed_hint_fails_fast() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server_calls = calls.clone();
+        let addr = crate::test_support::FakeTso::new()
+            .on_get_seq(move |_req| {
+                server_calls.fetch_add(1, Ordering::SeqCst);
+                async { Err(crate::test_support::make_status_with_malformed_hint()) }
+            })
+            .spawn()
+            .await;
+        let policy = RetryPolicy {
+            overall_deadline: Duration::from_secs(60),
+            per_attempt_deadline: Duration::from_secs(30),
+            ..RetryPolicy::default()
+        };
+        let pool = ChannelPool::new(vec![format!("http://{addr}")], None, false, policy);
+
+        match issue_seq_rpc(&pool, "orders", 1).await {
+            Err(ClientError::Rpc(status)) => {
+                assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+            }
+            other => panic!("a malformed hint must surface the refusal, got {other:?}"),
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a malformed hint is not an election signal, so the call must not ask again",
+        );
+    }
+
     /// A pool whose endpoints all refuse to connect exercises issue_seq_rpc's
     /// connect-failure arm: every attempt fails before any bytes reach the wire
     /// (pre-commit-certain), so the loop surfaces a transport error fast rather
@@ -2590,6 +2623,38 @@ mod tests {
             calls.load(Ordering::SeqCst),
             NO_LEADER_REPLIES + 1,
             "the call must ask again after each answer that names no leader, and stop at the block",
+        );
+    }
+
+    /// Batch analogue of `seq_malformed_hint_fails_fast`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn seq_batch_malformed_hint_fails_fast() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server_calls = calls.clone();
+        let addr = crate::test_support::FakeTso::new()
+            .on_get_seq_batch(move |_req| {
+                server_calls.fetch_add(1, Ordering::SeqCst);
+                async { Err(crate::test_support::make_status_with_malformed_hint()) }
+            })
+            .spawn()
+            .await;
+        let policy = RetryPolicy {
+            overall_deadline: Duration::from_secs(60),
+            per_attempt_deadline: Duration::from_secs(30),
+            ..RetryPolicy::default()
+        };
+        let pool = ChannelPool::new(vec![format!("http://{addr}")], None, false, policy);
+
+        match issue_seq_batch_rpc(&pool, &[("orders", 1), ("invoices", 2)]).await {
+            Err(ClientError::Rpc(status)) => {
+                assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+            }
+            other => panic!("a malformed hint must surface the refusal, got {other:?}"),
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a malformed hint is not an election signal, so the call must not ask again",
         );
     }
 

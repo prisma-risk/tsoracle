@@ -29,6 +29,7 @@
 //! Opt in: `cargo test -p tsoracle-tests --features dst --test client_leaderless_dst`.
 
 use core::pin::Pin;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -36,7 +37,7 @@ use std::time::Duration;
 use futures::Stream;
 use tsoracle_client::{Client, ClientBuilder, ClientError, RetryPolicy};
 use tsoracle_consensus::{ConsensusDriver, ConsensusError, LeaderState};
-use tsoracle_core::{Epoch, PeerEndpoint};
+use tsoracle_core::{Epoch, PeerEndpoint, SeqKey};
 use tsoracle_server::test_fakes::InMemoryDriver;
 use tsoracle_server::{Clock, Server};
 use tsoracle_server_testkit::{into_sim_parts, serve, sim_channel};
@@ -49,10 +50,15 @@ const EPOCH_BASE_MS: u64 = 1_700_000_000_000;
 const LEADER_STOPS_AT: Duration = Duration::from_secs(1);
 /// The load continues for this time after the next leader starts.
 const LOAD_AFTER_ELECTION: Duration = Duration::from_secs(5);
+const OVERALL_DEADLINE: Duration = Duration::from_secs(20);
+
+/// The durable sequence counters that all nodes share.
+type Counters = Arc<Mutex<BTreeMap<String, u64>>>;
 
 /// One node of a cluster: its own view of leadership over the durable state that all nodes share.
 struct NodeDriver {
     durable: Arc<InMemoryDriver>,
+    counters: Counters,
     leadership: InMemoryDriver,
 }
 
@@ -69,6 +75,31 @@ impl ConsensusDriver for NodeDriver {
     async fn persist_high_water(&self, at_least: u64, epoch: Epoch) -> Result<u64, ConsensusError> {
         self.durable.persist_high_water(at_least, epoch).await
     }
+
+    async fn advance_dense(
+        &self,
+        key: &SeqKey,
+        count: u32,
+        _epoch: Epoch,
+    ) -> Result<u64, ConsensusError> {
+        let mut counters = self.counters.lock().unwrap();
+        let counter = counters.entry(key.as_str().to_string()).or_default();
+        let start = *counter;
+        *counter += u64::from(count);
+        Ok(start)
+    }
+
+    async fn advance_dense_batch(
+        &self,
+        entries: &[(SeqKey, u32)],
+        epoch: Epoch,
+    ) -> Result<Vec<u64>, ConsensusError> {
+        let mut starts = Vec::with_capacity(entries.len());
+        for (key, count) in entries {
+            starts.push(self.advance_dense(key, *count, epoch).await?);
+        }
+        Ok(starts)
+    }
 }
 
 /// The wall clock of all nodes. It follows the simulated time.
@@ -83,21 +114,43 @@ impl Clock for SimClock {
 
 struct Cluster {
     nodes: Vec<Arc<NodeDriver>>,
+    counters: Counters,
 }
 
 impl Cluster {
     fn new() -> Self {
         let durable = Arc::new(InMemoryDriver::new());
+        let counters = Counters::default();
         let nodes = NODES
             .iter()
             .map(|_| {
                 Arc::new(NodeDriver {
                     durable: durable.clone(),
+                    counters: counters.clone(),
                     leadership: InMemoryDriver::new(),
                 })
             })
             .collect();
-        Cluster { nodes }
+        Cluster { nodes, counters }
+    }
+
+    /// Run the real server of each node on the simulated network.
+    fn start_servers(&self, sim: &mut turmoil::Sim<'_>) {
+        for (index, name) in NODES.into_iter().enumerate() {
+            let node = self.nodes[index].clone();
+            sim.host(name, move || {
+                let node = node.clone();
+                async move {
+                    let server = Server::builder()
+                        .consensus_driver(node)
+                        .clock(Arc::new(SimClock))
+                        .build()
+                        .unwrap();
+                    let parts = into_sim_parts(server)?;
+                    serve(parts.routes, PORT).await
+                }
+            });
+        }
     }
 
     /// `leader` wins `epoch`, and each other node names it.
@@ -131,11 +184,19 @@ struct Tally {
     slowest_call: Duration,
 }
 
+fn simulation<'a>() -> turmoil::Sim<'a> {
+    turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(60))
+        .min_message_latency(Duration::from_millis(1))
+        .max_message_latency(Duration::from_millis(1))
+        .build()
+}
+
 async fn sim_client() -> Result<Client, ClientError> {
     ClientBuilder::endpoints(NODES.iter().map(|node| format!("{node}:{PORT}")).collect())
         .retry_policy(RetryPolicy {
             max_attempts: 50,
-            overall_deadline: Duration::from_secs(20),
+            overall_deadline: OVERALL_DEADLINE,
             ..RetryPolicy::default()
         })
         .channel_connector(|endpoint: &str| {
@@ -156,27 +217,9 @@ fn load_across_leader_change(leaderless: Duration) -> Tally {
     let tally = Arc::new(Mutex::new(Tally::default()));
     let first_calls = Arc::new(AtomicU64::new(0));
 
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(60))
-        .min_message_latency(Duration::from_millis(1))
-        .max_message_latency(Duration::from_millis(1))
-        .build();
+    let mut sim = simulation();
 
-    for (index, name) in NODES.into_iter().enumerate() {
-        let node = cluster.nodes[index].clone();
-        sim.host(name, move || {
-            let node = node.clone();
-            async move {
-                let server = Server::builder()
-                    .consensus_driver(node)
-                    .clock(Arc::new(SimClock))
-                    .build()
-                    .unwrap();
-                let parts = into_sim_parts(server)?;
-                serve(parts.routes, PORT).await
-            }
-        });
-    }
+    cluster.start_servers(&mut sim);
 
     let election_calls = first_calls.clone();
     sim.client("election", async move {
@@ -258,4 +301,133 @@ fn a_call_waits_while_no_node_names_a_leader() {
 #[test]
 fn a_leader_change_without_a_gap_gives_no_error() {
     assert_change_is_only_a_pause(Duration::ZERO);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Call {
+    Timestamp,
+    Sequence,
+    Batch,
+}
+
+impl Call {
+    async fn issue(self, client: &Client) -> Result<(), ClientError> {
+        match self {
+            Call::Timestamp => client.get_ts().await.map(drop),
+            Call::Sequence => client.get_seq("orders", 1).await.map(drop),
+            Call::Batch => client
+                .get_seq_batch(&[("orders", 1), ("invoices", 2)])
+                .await
+                .map(drop),
+        }
+    }
+}
+
+/// Issue one call on a cluster that never elects a leader. Give its error and its duration.
+fn call_that_never_finds_a_leader(call: Call) -> (ClientError, Duration) {
+    let cluster = Cluster::new();
+    let mut sim = simulation();
+    cluster.start_servers(&mut sim);
+    cluster.lose_leader(Epoch(1));
+
+    let ended = Arc::new(Mutex::new(None));
+    let result = ended.clone();
+    sim.client("caller", async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let client = sim_client().await?;
+        let started = tokio::time::Instant::now();
+        let error = call
+            .issue(&client)
+            .await
+            .expect_err("no node leads, so no call can succeed");
+        *result.lock().unwrap() = Some((error, started.elapsed()));
+        Ok(())
+    });
+    sim.run().unwrap();
+    assert!(
+        cluster.counters.lock().unwrap().is_empty(),
+        "a node that does not lead must not advance a counter",
+    );
+    ended.lock().unwrap().take().unwrap()
+}
+
+/// The caller must learn that no node leads. A timeout, an unreachable pool or an uncertain
+/// sequence would each send the caller in the wrong direction.
+#[test]
+fn a_call_reports_not_leader_at_its_deadline_when_no_leader_comes() {
+    // A sequence call starts no attempt that has less time than one full attempt.
+    let earliest = OVERALL_DEADLINE - RetryPolicy::default().per_attempt_deadline;
+    let latest = OVERALL_DEADLINE + Duration::from_millis(100);
+    for call in [Call::Timestamp, Call::Sequence, Call::Batch] {
+        let (error, elapsed) = call_that_never_finds_a_leader(call);
+        println!("{call:?} without a leader: {elapsed:?}, {error}");
+        match error {
+            ClientError::Rpc(status) => {
+                assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{call:?}");
+                assert_eq!(status.message(), "not leader", "{call:?}");
+            }
+            other => panic!("{call:?} must report that no node leads, got {other:?}"),
+        }
+        assert!(
+            (earliest..=latest).contains(&elapsed),
+            "{call:?} must wait until its overall deadline and not longer; it ended at {elapsed:?}",
+        );
+    }
+}
+
+/// Sequence calls wait across a leader change, and no wait spends a second block.
+#[test]
+fn sequence_calls_wait_for_the_next_leader_and_leave_no_hole() {
+    const LEADERLESS: Duration = Duration::from_secs(2);
+    const BLOCK: u32 = 3;
+
+    for call in [Call::Sequence, Call::Batch] {
+        let cluster = Arc::new(Cluster::new());
+        let mut sim = simulation();
+        cluster.start_servers(&mut sim);
+
+        let nodes = cluster.clone();
+        sim.client("election", async move {
+            nodes.elect(0, Epoch(1));
+            tokio::time::sleep(LEADER_STOPS_AT).await;
+            nodes.lose_leader(Epoch(1));
+            tokio::time::sleep(LEADERLESS).await;
+            nodes.elect(1, Epoch(2));
+            Ok(())
+        });
+
+        let issued = Arc::new(Mutex::new((0_u64, Duration::ZERO)));
+        let seen = issued.clone();
+        sim.client("caller", async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let client = sim_client().await?;
+            while turmoil::sim_elapsed().unwrap()
+                < LEADER_STOPS_AT + LEADERLESS + LOAD_AFTER_ELECTION
+            {
+                let started = tokio::time::Instant::now();
+                let block = match call {
+                    Call::Batch => client.get_seq_batch(&[("orders", BLOCK)]).await?[0],
+                    _ => client.get_seq("orders", BLOCK).await?,
+                };
+                let mut seen = seen.lock().unwrap();
+                assert_eq!(block.start, seen.0, "each block must follow the one before");
+                seen.0 += u64::from(BLOCK);
+                seen.1 = seen.1.max(started.elapsed());
+            }
+            Ok(())
+        });
+        sim.run().unwrap();
+
+        let (issued, slowest) = *issued.lock().unwrap();
+        println!("{call:?}: {issued} values issued, slowest call {slowest:?}");
+        assert!(
+            slowest >= LEADERLESS - Duration::from_millis(100),
+            "one {call:?} call must span the gap; slowest: {slowest:?}",
+        );
+        assert_eq!(
+            cluster.counters.lock().unwrap().get("orders").copied(),
+            Some(issued),
+            "the cluster must spend only the blocks that the caller received",
+        );
+    }
 }
