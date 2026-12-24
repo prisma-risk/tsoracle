@@ -62,8 +62,10 @@ use tsoracle_openraft_toolkit::{
 };
 
 mod peer_dial;
+mod peer_lookup;
 
-use peer_dial::{Lookup, PeerClient, Pool, PooledDial, system_lookup};
+use peer_dial::{PeerClient, Pool, PooledDial};
+use peer_lookup::{Lookup, system_lookup};
 
 type NodeId = u64;
 
@@ -1056,7 +1058,7 @@ mod tests {
         let mut guard = pool.lock().await;
         let peer = guard
             .entry(entry.key.clone())
-            .or_insert_with(PeerDials::new);
+            .or_insert_with(|| PeerDials::new(target));
         peer.add(entry.dial.clone());
         drop(guard);
         entry

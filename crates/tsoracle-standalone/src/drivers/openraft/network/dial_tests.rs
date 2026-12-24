@@ -41,6 +41,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::ServerTlsConfig;
 
 use super::peer_dial::*;
+use super::peer_lookup::*;
 use super::tls_tests::{mint, node_material};
 use super::*;
 use crate::peer_tls::PeerTlsMaterial;
@@ -881,7 +882,7 @@ async fn calls_that_joined_a_failed_dial_share_a_new_one() {
     let key = nets[0].pool_key();
     // Stop the clock first, or the old dial can already be so old that the calls start a new one.
     let _clock = stop_clock();
-    let mut dials = PeerDials::new();
+    let mut dials = PeerDials::new(2);
     dials.add(old);
     factory.pool.lock().await.insert(key, dials);
 
@@ -1487,6 +1488,8 @@ struct NameServerState {
     hanging: usize,
     /// A lookup with a smaller number does not hang.
     released: usize,
+    /// One more lookup that does not hang.
+    also_released: Option<usize>,
 }
 
 impl NameServer {
@@ -1504,6 +1507,7 @@ impl NameServer {
             asked: 0,
             hanging: 0,
             released: 0,
+            also_released: None,
         };
         NameServer {
             state: Arc::new((StdMutex::new(state), std::sync::Condvar::new())),
@@ -1543,7 +1547,9 @@ impl NameServer {
                 state.hanging += 1;
                 state = shared
                     .1
-                    .wait_while(state, |state| state.released <= number)
+                    .wait_while(state, |state| {
+                        state.released <= number && state.also_released != Some(number)
+                    })
                     .unwrap();
                 state.hanging -= 1;
             }
@@ -1659,7 +1665,7 @@ async fn the_lookups_that_hang_have_a_limit() {
     let mut net = names.network(None, addr.port()).await;
     let _clock = stop_clock();
     let from = Instant::now();
-    while from.elapsed() < 3 * PEER_DIAL_TIMEOUT {
+    while from.elapsed() < 5 * PEER_DIAL_TIMEOUT {
         let (result, _) = run_clock(heartbeat(&mut net, VOTE), 5 * STEP, || true).await;
         assert_unreachable(result);
     }
@@ -1718,9 +1724,13 @@ async fn a_lookup_that_ends_within_30_s_connects() {
         if connects {
             without_time(heartbeat(&mut net, VOTE)).await.unwrap();
         } else {
-            // The place of the first lookup is free, so one more can start. It also hangs.
+            // Each step of the clock gives the late answer real time to lead to a connection.
+            let may_advance = || {
+                std::thread::sleep(NameServer::THREAD_START);
+                true
+            };
             let call = heartbeat(&mut net, VOTE);
-            let (result, _) = run_clock(call, STEP, || names.asked() == 25).await;
+            let (result, _) = run_clock(call, STEP, may_advance).await;
             assert_unreachable(result);
         }
         assert_eq!(peer.calls(), usize::from(connects));
@@ -1778,9 +1788,9 @@ async fn a_lookup_that_ends_after_the_shutdown_opens_no_socket() {
     assert_eq!(alive_tasks(), before);
 }
 
-/// All 24 places for lookups of a peer are in use, and no lookup ends. Each vote to it then ends at
-/// its deadline. A different peer has its own places. When one of the lookups ends, the next vote
-/// reaches the peer.
+/// All 24 fast places for lookups of a peer are in use, one more lookup started, and no lookup
+/// ends. Until the next one can start, each vote to the peer ends at its deadline. A different peer
+/// has its own places. When fewer than 24 lookups hang, the next vote reaches the peer.
 #[tokio::test]
 async fn a_peer_with_all_lookups_in_use_costs_a_vote_its_deadline_only() {
     let (peer, addr) = Peer::serve(None).await;
@@ -1790,21 +1800,99 @@ async fn a_peer_with_all_lookups_in_use_costs_a_vote_its_deadline_only() {
     let mut net = network(&mut factory, 2, &name).await;
     let mut other = network(&mut factory, 3, &name).await;
     let _clock = stop_clock();
-    hanging_dials(&mut net, 24, || names.hanging()).await;
+    hanging_dials(&mut net, 25, || names.hanging()).await;
 
     names.change(|state| state.away = false);
-    for _ in 0..5 {
+    for _ in 0..3 {
         let (result, took) = run_clock(heartbeat(&mut net, VOTE), STEP, || true).await;
         assert_unreachable(result);
         assert_limit(took, VOTE);
     }
-    assert_eq!(names.asked(), 24);
+    assert_eq!(names.asked(), 25);
     without_time(heartbeat(&mut other, VOTE)).await.unwrap();
-    assert_eq!((names.asked(), peer.calls()), (25, 1));
+    assert_eq!((names.asked(), peer.calls()), (26, 1));
 
-    names.change(|state| state.released = 1);
+    names.change(|state| state.released = 2);
     without_time(heartbeat(&mut net, VOTE)).await.unwrap();
     assert_eq!(peer.calls(), 2);
+}
+
+/// The name server is away for 28 s and the lookups that started in that time never end. After it
+/// is back, the next election must reach the peer.
+#[tokio::test]
+async fn a_peer_is_reached_again_although_no_old_lookup_ends() {
+    let (_peer, addr) = Peer::serve(None).await;
+    let names = NameServer::at(addr, true);
+    let mut net = names.network(None, addr.port()).await;
+    let _clock = stop_clock();
+    hanging_dials(&mut net, 24, || names.hanging()).await;
+    names.change(|state| state.away = false);
+    let took = time_to_an_answer(&mut net, |_| names.no_answer_yet()).await;
+    assert!(took < 2 * ELECTION, "the peer got its call after {took:?}");
+}
+
+/// While 24 or more lookups hang, one more starts each 5 s and not earlier. The peer thus gets a
+/// call at most 5 s after the name server is back.
+#[tokio::test]
+async fn one_more_lookup_starts_each_5_s_while_all_hang() {
+    let (_peer, addr) = Peer::serve(None).await;
+    let names = NameServer::at(addr, true);
+    let mut net = names.network(None, addr.port()).await;
+    let _clock = stop_clock();
+    hanging_dials(&mut net, 24, || names.hanging()).await;
+    let mut call = pin!(heartbeat(&mut net, Duration::from_secs(40)));
+    for number in 25..=27 {
+        let more = async {
+            wait_until("one more lookup", || names.asked() == number).await;
+            tokio::time::advance(Duration::from_millis(4990)).await;
+            for _ in 0..10 {
+                real_pause().await;
+            }
+            assert_eq!(names.asked(), number, "a lookup started too early");
+            // One timer tick more than 5 s after the start of the newest lookup.
+            tokio::time::advance(Duration::from_millis(11)).await;
+        };
+        tokio::select! {
+            result = &mut call => panic!("no lookup ends: {result:?}"),
+            () = more => {}
+        }
+    }
+    // The next one just started and also hangs.
+    tokio::select! {
+        result = &mut call => panic!("no lookup ends: {result:?}"),
+        () = wait_until("the last lookup", || names.hanging() == 28) => {}
+    }
+    names.change(|state| state.away = false);
+    let (result, took) = run_clock(&mut call, STEP, || names.no_answer_yet()).await;
+    result.unwrap();
+    assert!(
+        took <= Duration::from_secs(5) + STEP,
+        "the peer got its call after {took:?}"
+    );
+}
+
+/// When all fast places are in use, many dials wait for one more lookup. The newest one gets it. An
+/// old one would end before a lookup of some seconds, and such a peer would never connect.
+#[tokio::test]
+async fn one_more_lookup_goes_to_the_newest_dial() {
+    let (peer, addr) = Peer::serve(None).await;
+    let names = NameServer::at(addr, true);
+    let mut net = names.network(None, addr.port()).await;
+    let _clock = stop_clock();
+    hanging_dials(&mut net, 24, || names.hanging()).await;
+    // The dials that wait must be older than 26 s, or they could also use an answer after 4 s.
+    while names.asked() < 33 {
+        let (result, _) = run_clock(heartbeat(&mut net, VOTE), 2 * STEP, || true).await;
+        assert_unreachable(result);
+    }
+    let from = Instant::now();
+    while from.elapsed() < Duration::from_secs(4) {
+        let (result, _) = run_clock(heartbeat(&mut net, VOTE), 2 * STEP, || true).await;
+        assert_unreachable(result);
+    }
+    names.change(|state| state.also_released = Some(32));
+    without_time(heartbeat(&mut net, VOTE)).await.unwrap();
+    assert_eq!(peer.calls(), 1);
 }
 
 /// The pool keeps the entry of a removed peer while one of its lookups hangs, because the entry has

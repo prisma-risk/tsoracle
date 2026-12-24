@@ -22,26 +22,23 @@
 //
 
 //! The dials of the openraft peers: name lookup, TCP and TLS, their limits, and the pool that the
-//! calls to a peer share. A dial that hangs never stops a later one. [`PeerNetwork::client`] has
+//! calls to a peer share. A dial that hangs does not stop a later one. [`PeerNetwork::client`] has
 //! the rule for that.
 
 use std::collections::HashMap;
-use std::io;
-use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared, select_all};
 use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::client::legacy::connect::dns::Name;
 use openraft::error::{RPCError, Unreachable};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Mutex;
 use tokio::time::{Instant, timeout_at};
 use tonic::transport::{Channel, ClientTlsConfig};
 use tsoracle_driver_openraft::TypeConfig;
 
+use super::peer_lookup::{PeerLookups, PeerResolver};
 use super::proto::raft_peer_service_client::RaftPeerServiceClient;
 use super::{NodeId, PeerNetwork};
 
@@ -61,11 +58,6 @@ pub(super) const PEER_DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// when all earlier ones hang.
 pub(super) const PEER_NEXT_DIAL_AFTER: Duration = Duration::from_millis(900);
 
-/// Lookups of one peer that can run at the same time. A lookup holds a blocking thread until the
-/// resolver returns, and nothing can stop it earlier. With one new dial each 0.9 s, this number is
-/// sufficient for 20 s without a name server. The runtime has 512 blocking threads by default.
-pub(super) const PEER_MAX_LOOKUPS: usize = 24;
-
 /// HTTP/2 keepalive of a peer channel. It pings only while a call is open. A peer that goes away
 /// without a FIN or an RST thus fails a snapshot after the interval plus the timeout, and not at
 /// [`SNAPSHOT_SEND_TIMEOUT`](super::SNAPSHOT_SEND_TIMEOUT). A unary call does not depend on it,
@@ -82,46 +74,6 @@ pub(super) const PEER_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(25);
 // ---------------------------------------------------------------------------
 // One dial.
 // ---------------------------------------------------------------------------
-
-/// Resolves a host name on a blocking thread.
-pub(super) type Lookup = Arc<dyn Fn(&str) -> io::Result<Vec<SocketAddr>> + Send + Sync>;
-
-/// The resolver of the operating system.
-pub(super) fn system_lookup() -> Lookup {
-    Arc::new(|host| Ok((host, 0).to_socket_addrs()?.collect()))
-}
-
-/// The resolver of the connector, with a limit on the lookups of one peer.
-#[derive(Clone)]
-struct PeerResolver {
-    lookup: Lookup,
-    permits: Arc<Semaphore>,
-}
-
-impl tonic::codegen::Service<Name> for PeerResolver {
-    type Response = std::vec::IntoIter<SocketAddr>;
-    type Error = io::Error;
-    type Future = BoxFuture<'static, io::Result<Self::Response>>;
-
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, name: Name) -> Self::Future {
-        let lookup = self.lookup.clone();
-        let permits = self.permits.clone();
-        async move {
-            let permit = permits.acquire_owned().await.map_err(io::Error::other)?;
-            let addrs = tokio::task::spawn_blocking(move || {
-                // The thread holds the permit, because it outlives a dial that is dropped.
-                let _permit = permit;
-                lookup(name.as_str())
-            });
-            Ok(addrs.await.map_err(io::Error::other)??.into_iter())
-        }
-        .boxed()
-    }
-}
 
 /// Connect to `addr`. Each dial, and each reconnect of its channel, resolves the name again.
 async fn dial(
@@ -174,14 +126,14 @@ pub(super) type Pool = Arc<Mutex<HashMap<(NodeId, String), PeerDials>>>;
 /// only one that stays.
 pub(super) struct PeerDials {
     started: Vec<(Instant, PeerDial)>,
-    lookups: Arc<Semaphore>,
+    lookups: Arc<PeerLookups>,
 }
 
 impl PeerDials {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(target: NodeId) -> Self {
         PeerDials {
             started: Vec::new(),
-            lookups: Arc::new(Semaphore::new(PEER_MAX_LOOKUPS)),
+            lookups: PeerLookups::new(target),
         }
     }
 
@@ -208,7 +160,7 @@ impl PeerDials {
 
     /// An entry without a dial stays while a lookup runs, because it holds the limit for them.
     fn is_unused(&self) -> bool {
-        self.started.is_empty() && self.lookups.available_permits() == PEER_MAX_LOOKUPS
+        self.started.is_empty() && self.lookups.is_idle()
     }
 }
 
@@ -276,11 +228,17 @@ impl PeerNetwork {
 
     /// Return the dials that a call can wait for, and the time at which it must look again. If no
     /// dial is younger than [`PEER_NEXT_DIAL_AFTER`], start one and add it to `own`.
+    ///
+    /// The newest dial is the first one, and the call must poll them in this order. When one more
+    /// name lookup can start, the first dial that asks gets it. The newest dial has the most time
+    /// left to use the answer.
     async fn dials(&self, own: &mut Vec<PeerDial>) -> (Vec<PeerDial>, Instant) {
         let now = Instant::now();
         let mut pool = self.pool.lock().await;
         sweep(&mut pool);
-        let peer = pool.entry(self.pool_key()).or_insert_with(PeerDials::new);
+        let peer = pool
+            .entry(self.pool_key())
+            .or_insert_with(|| PeerDials::new(self.target));
         let mut look_again = match peer.started.last() {
             Some((at, _)) => *at + PEER_NEXT_DIAL_AFTER,
             None => now,
@@ -288,7 +246,7 @@ impl PeerNetwork {
         if peer.connection().is_none() && look_again <= now {
             let resolver = PeerResolver {
                 lookup: self.lookup.clone(),
-                permits: peer.lookups.clone(),
+                lookups: peer.lookups.clone(),
             };
             let new = dial(self.addr.clone(), self.tls.clone(), resolver)
                 .boxed()
@@ -297,7 +255,8 @@ impl PeerNetwork {
             own.push(new);
             look_again = now + PEER_NEXT_DIAL_AFTER;
         }
-        let dials = peer.started.iter().map(|(_, dial)| dial.clone()).collect();
+        let newest_first = peer.started.iter().rev();
+        let dials = newest_first.map(|(_, dial)| dial.clone()).collect();
         (dials, look_again)
     }
 
