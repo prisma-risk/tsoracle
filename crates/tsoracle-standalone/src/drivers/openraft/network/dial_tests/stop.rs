@@ -249,6 +249,26 @@ async fn the_stop_with_a_silent_client_frees_the_port_and_the_storage() {
     drop(client);
 }
 
+/// A client that sends part of the HTTP/2 preface keeps its socket open through the grace.
+/// The storage must be available as soon as shutdown returns.
+#[tokio::test]
+async fn the_limit_of_the_stop_closes_a_partial_preface_and_frees_the_storage() {
+    let (node, addr, data) = node().await;
+    let fatal = node.fatal_signal();
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let _clock = stop_clock();
+    without_time(client.write_all(b"PRI")).await.unwrap();
+    without_time(client.read_u8()).await.unwrap();
+
+    assert_limit(stop(node).await, STOP_GRACE);
+    drop(open_rocksdb(data.path()).expect("shutdown released the storage"));
+    drop(TcpListener::bind(addr).await.unwrap());
+    without_time(client.read_to_end(&mut Vec::new()))
+        .await
+        .unwrap();
+    assert_eq!(fatal.check(), None);
+}
+
 // ---------------------------------------------------------------------------
 // A connection with a call.
 // ---------------------------------------------------------------------------

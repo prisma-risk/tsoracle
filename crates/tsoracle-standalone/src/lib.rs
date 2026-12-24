@@ -84,6 +84,8 @@ pub(crate) mod admin_tls;
 /// and peer transport.
 pub struct Standalone {
     pub driver: Arc<dyn ConsensusDriver>,
+    #[cfg(feature = "openraft")]
+    storage_shutdown: Option<drivers::openraft::StorageShutdown>,
     transport: TransportHandle,
     /// Driver-specific action run when the shutdown signal fires, BEFORE the
     /// client server stops accepting (openraft: graceful leadership handoff;
@@ -113,11 +115,17 @@ impl Standalone {
         self.drain.take()
     }
 
-    /// Cooperatively stop the peer transport. Call off the same shutdown
-    /// signal that stops the client gRPC server.
+    /// Stop the peer and admin transports and release storage owned by the node.
+    /// Clones of the public driver or admin handles can keep storage open.
     pub async fn shutdown(mut self) {
-        self.admin_transport.shutdown().await;
-        self.transport.shutdown().await;
+        tokio::join!(self.admin_transport.shutdown(), self.transport.shutdown());
+        #[cfg(feature = "openraft")]
+        if let Some(storage_shutdown) = self.storage_shutdown.take() {
+            let storage_owned_by_node =
+                Arc::strong_count(&self.driver) == 1 && Arc::strong_count(&self.admin) == 1;
+            drop(self);
+            storage_shutdown.finish(storage_owned_by_node).await;
+        }
     }
 
     /// Address the admin gRPC server actually bound to (resolves `:0` to the

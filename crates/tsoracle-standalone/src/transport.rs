@@ -28,6 +28,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
+#[cfg(feature = "openraft")]
+use tsoracle_server::server_shutdown::serve_with_connection_shutdown;
 use tsoracle_server::server_shutdown::{ServerTask, drain_server_task};
 
 /// One-per-node fail-fast signal. Any supervised transport-server task that
@@ -135,6 +137,39 @@ impl TransportHandle {
         Fut: Future<Output = Result<(), E>> + Send + 'static,
         E: std::fmt::Debug + Send + 'static,
     {
+        Self::spawn_supervised_inner(component, fatal, false, serve)
+    }
+
+    #[cfg(feature = "openraft")]
+    pub(crate) fn spawn_supervised_grpc(
+        component: &'static str,
+        fatal: FatalSignal,
+        server: tonic::transport::Server,
+        routes: tonic::service::Routes,
+        listener: tokio::net::TcpListener,
+    ) -> Self {
+        Self::spawn_supervised_inner(component, fatal, true, move |shutdown| {
+            serve_with_connection_shutdown(
+                server,
+                routes,
+                tokio_stream::wrappers::TcpListenerStream::new(listener),
+                shutdown,
+                component,
+            )
+        })
+    }
+
+    fn spawn_supervised_inner<F, Fut, E>(
+        component: &'static str,
+        fatal: FatalSignal,
+        server_bounds_drain: bool,
+        serve: F,
+    ) -> Self
+    where
+        F: FnOnce(Pin<Box<dyn Future<Output = ()> + Send>>) -> Fut,
+        Fut: Future<Output = Result<(), E>> + Send + 'static,
+        E: std::fmt::Debug + Send + 'static,
+    {
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
         let (server_stop_tx, server_stop_rx) = oneshot::channel::<()>();
         let stop_requested = Arc::new(AtomicBool::new(false));
@@ -153,7 +188,7 @@ impl TransportHandle {
                 request = cancel_rx => {
                     // Dropping the handle requests a cooperative stop and detaches the supervisor.
                     let _ = server_stop_tx.send(());
-                    if request.is_ok() {
+                    if request.is_ok() && !server_bounds_drain {
                         server.drain(component).await
                     } else {
                         server.join().await.map(Some)
@@ -183,7 +218,7 @@ impl TransportHandle {
         }
     }
 
-    /// Signal the server to stop. If it exceeds the grace period, abort it and wait for it to end.
+    /// Signal the server to stop and wait for it to finish its bounded shutdown.
     /// Idempotent: calling twice is harmless.
     pub async fn shutdown(&mut self) {
         if let Some(cancel) = self.cancel.take() {

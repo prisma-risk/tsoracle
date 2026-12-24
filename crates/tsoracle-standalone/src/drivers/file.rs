@@ -49,6 +49,8 @@ pub(crate) fn build_file(cfg: FileConfig) -> Result<Standalone, StandaloneError>
         })?;
     Ok(Standalone {
         driver: driver as Arc<dyn ConsensusDriver>,
+        #[cfg(feature = "openraft")]
+        storage_shutdown: None,
         transport: TransportHandle::noop(),
         drain: None,
         admin: std::sync::Arc::new(crate::admin::UnsupportedAdmin::new(

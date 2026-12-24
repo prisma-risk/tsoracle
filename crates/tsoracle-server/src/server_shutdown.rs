@@ -23,6 +23,7 @@
 
 //! Bound the time a server task waits for connections to drain.
 
+use std::convert::Infallible;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -31,9 +32,14 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinError, JoinHandle};
+use tokio_stream::wrappers::WatchStream;
 use tokio_stream::{Stream, StreamExt};
+use tonic::body::Body;
+use tonic::codegen::{BoxFuture, Service, http};
+use tonic::service::Routes;
+use tonic::transport::Server;
 use tonic::transport::server::{Connected, TcpConnectInfo};
 
 /// A connection that never sends the HTTP/2 preface can block tonic's drain indefinitely.
@@ -67,7 +73,7 @@ pub(crate) async fn drain_within_grace<F: Future>(
             #[cfg(feature = "tracing")]
             tracing::warn!(
                 component = _component,
-                "server did not stop within the shutdown grace; aborting it"
+                "server did not stop within the shutdown grace; forcing shutdown"
             );
             None
         }
@@ -97,30 +103,148 @@ impl<T> Drop for ServerTask<T> {
     }
 }
 
-/// Close silent sockets when their incoming stream is dropped. Tonic spawns each connection in
-/// its own task, so ending the serve task alone cannot close a socket waiting for its first byte.
-/// Once a peer sends data, tonic retains ownership of its connection and can drain active RPCs.
-pub fn close_silent_on_drop(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shutdown {
+    Running,
+    Draining,
+    Closing,
+}
+
+/// Serve gRPC with a bounded drain. The server owns the shutdown signal for accepted sockets
+/// and requests. Tonic can drop the listener as soon as it starts its graceful shutdown.
+pub async fn serve_with_connection_shutdown(
+    server: Server,
+    routes: Routes,
     incoming: impl Stream<Item = io::Result<TcpStream>>,
-) -> impl Stream<Item = io::Result<impl AsyncRead + AsyncWrite + Connected + Unpin + Send>> {
-    let (active, _) = watch::channel(());
-    incoming.map(move |socket| {
-        let mut closed = active.subscribe();
-        socket.map(|socket| SilentConnection {
-            socket,
-            closed: Some(Box::pin(async move {
-                let _ = closed.changed().await;
-            })),
+    shutdown: impl Future<Output = ()>,
+    component: &'static str,
+) -> Result<(), tonic::transport::Error> {
+    let (signal, state) = watch::channel(Shutdown::Running);
+    let (stop, stopped) = oneshot::channel();
+    let result = {
+        let incoming = incoming.map(|socket| {
+            socket.map(|socket| Connection {
+                socket,
+                shutdown: WatchStream::new(state.clone()),
+                phase: Shutdown::Running,
+                received_data: false,
+            })
+        });
+        let routes = ShutdownRoutes {
+            routes: routes.prepare(),
+            shutdown: state.clone(),
+        };
+        let serve = server.serve_with_incoming_shutdown(routes, incoming, async {
+            let _ = stopped.await;
+        });
+        tokio::pin!(serve);
+        tokio::select! {
+            result = &mut serve => result,
+            () = shutdown => {
+                signal.send_replace(Shutdown::Draining);
+                let _ = stop.send(());
+                match drain_within_grace(&mut serve, component).await {
+                    Some(result) => result,
+                    None => {
+                        signal.send_replace(Shutdown::Closing);
+                        serve.await
+                    }
+                }
+            }
+        }
+    };
+    drop(state);
+    // Hyper can run request futures in tasks separate from the connection. Wait until both
+    // have dropped their state, including on an early return from the serve future.
+    signal.send_replace(Shutdown::Closing);
+    signal.closed().await;
+    result
+}
+
+#[derive(Clone)]
+struct ShutdownRoutes {
+    routes: Routes,
+    shutdown: watch::Receiver<Shutdown>,
+}
+
+impl Service<http::Request<Body>> for ShutdownRoutes {
+    type Response = http::Response<ShutdownBody>;
+    type Error = Infallible;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Service::<http::Request<Body>>::poll_ready(&mut self.routes, cx)
+    }
+
+    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+        let mut shutdown = self.shutdown.clone();
+        let response = self.routes.call(request);
+        Box::pin(async move {
+            let response = tokio::select! {
+                biased;
+                () = async { let _ = shutdown.wait_for(|phase| *phase == Shutdown::Closing).await; } => {
+                    tonic::Status::unavailable("server is stopping").into_http()
+                }
+                result = response => result?,
+            };
+            Ok(response.map(|body| ShutdownBody {
+                body,
+                _shutdown: shutdown,
+            }))
         })
-    })
+    }
 }
 
-struct SilentConnection {
+struct ShutdownBody {
+    body: Body,
+    _shutdown: watch::Receiver<Shutdown>,
+}
+
+impl http_body::Body for ShutdownBody {
+    type Data = <Body as http_body::Body>::Data;
+    type Error = tonic::Status;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+struct Connection {
     socket: TcpStream,
-    closed: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    shutdown: WatchStream<Shutdown>,
+    phase: Shutdown,
+    received_data: bool,
 }
 
-impl Connected for SilentConnection {
+impl Connection {
+    fn check_shutdown(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        while let Poll::Ready(phase) = Pin::new(&mut self.shutdown).poll_next(cx) {
+            self.phase = phase.unwrap_or(Shutdown::Closing);
+            if self.phase == Shutdown::Closing {
+                break;
+            }
+        }
+        if self.phase == Shutdown::Closing
+            || (self.phase == Shutdown::Draining && !self.received_data)
+        {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        Ok(())
+    }
+}
+
+impl Connected for Connection {
     type ConnectInfo = TcpConnectInfo;
 
     fn connect_info(&self) -> Self::ConnectInfo {
@@ -128,32 +252,27 @@ impl Connected for SilentConnection {
     }
 }
 
-impl AsyncRead for SilentConnection {
+impl AsyncRead for Connection {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if let Some(closed) = &mut self.closed
-            && closed.as_mut().poll(cx).is_ready()
-        {
-            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
-        }
+        self.check_shutdown(cx)?;
         let before = buf.filled().len();
         let result = Pin::new(&mut self.socket).poll_read(cx, buf);
-        if buf.filled().len() > before {
-            self.closed = None;
-        }
+        self.received_data |= buf.filled().len() > before;
         result
     }
 }
 
-impl AsyncWrite for SilentConnection {
+impl AsyncWrite for Connection {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        self.check_shutdown(cx)?;
         Pin::new(&mut self.socket).poll_write(cx, buf)
     }
 
@@ -162,6 +281,7 @@ impl AsyncWrite for SilentConnection {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        self.check_shutdown(cx)?;
         Pin::new(&mut self.socket).poll_write_vectored(cx, bufs)
     }
 
@@ -170,10 +290,12 @@ impl AsyncWrite for SilentConnection {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.check_shutdown(cx)?;
         Pin::new(&mut self.socket).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.check_shutdown(cx)?;
         Pin::new(&mut self.socket).poll_shutdown(cx)
     }
 }

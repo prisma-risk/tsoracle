@@ -39,7 +39,7 @@ use tsoracle_proto::v1::tso_service_server::TsoServiceServer;
 use crate::bt::Bt;
 use crate::clock::{Clock, SystemClock};
 use crate::leadership_gate::LeadershipGate;
-use crate::server_shutdown::{close_silent_on_drop, drain_within_grace};
+use crate::server_shutdown::serve_with_connection_shutdown;
 use crate::service::TsoServiceImpl;
 use crate::serving_core::ServingCore;
 
@@ -65,6 +65,12 @@ pub enum BuildError {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
+    #[error("bind client listener at {addr}: {source}")]
+    Bind {
+        addr: SocketAddr,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("transport: {0}")]
     Transport(#[from] tonic::transport::Error),
     #[error("consensus: {0}")]
@@ -555,8 +561,8 @@ impl Server {
     /// Run the gRPC server until either the caller's `shutdown` fires or the
     /// leader-watch task terminates.
     ///
-    /// The server task gets five seconds to drain after either stop signal. Tonic can
-    /// finish established connections after this method returns while the runtime remains alive.
+    /// Silent connections close when shutdown starts. Active calls have five seconds to
+    /// finish. The server closes remaining connections and waits for their cleanup.
     ///
     /// Three outcomes:
     /// 1. `shutdown` fires first → tonic drains in-flights and returns Ok.
@@ -578,41 +584,10 @@ impl Server {
         addr: SocketAddr,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), ServerError> {
-        #[cfg(any(feature = "tls-rustls", feature = "tls-native"))]
-        let tls_config = self.tls_config.clone();
-
-        // Read the `Copy` grace and clone the shared core and reporter before
-        // `into_router_parts` consumes `self`.
-        let shutdown_grace = self.shutdown_grace;
-        let core = self.core.clone();
-        let reporter = self.reporter.clone();
-        let parts = self.into_router_parts()?;
-        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
-
-        let mut tonic = TonicServer::builder();
-        #[cfg(any(feature = "tls-rustls", feature = "tls-native"))]
-        if let Some(cfg) = tls_config {
-            tonic = tonic.tls_config(cfg).map_err(ServerError::Transport)?;
-        }
-        let serve = tonic
-            .add_routes(parts.routes)
-            .serve_with_shutdown(addr, async {
-                let _ = cancel_rx.await;
-            });
-
-        serve_inner(
-            parts.cancel_tx,
-            parts.watch_handle,
-            parts.heartbeat_cancel_tx,
-            parts.heartbeat_handle,
-            serve,
-            shutdown,
-            cancel_tx,
-            shutdown_grace,
-            core,
-            reporter,
-        )
-        .await
+        let incoming = tonic::transport::server::TcpIncoming::bind(addr)
+            .map_err(|source| ServerError::Bind { addr, source })?
+            .with_nodelay(Some(true));
+        self.serve_incoming(incoming, shutdown).await
     }
 
     /// Run the gRPC server on a caller-provided `TcpListener` until either
@@ -624,8 +599,8 @@ impl Server {
     /// in. The listening socket is owned by the caller and passed here; tsoracle
     /// starts accepting on it immediately.
     ///
-    /// The server task gets five seconds to drain after either stop signal. Tonic can
-    /// finish established connections after this method returns while the runtime remains alive.
+    /// Silent connections close when shutdown starts. Active calls have five seconds to
+    /// finish. The server closes remaining connections and waits for their cleanup.
     ///
     /// Three outcomes:
     /// 1. `shutdown` fires first → tonic drains in-flights and returns `Ok`.
@@ -645,6 +620,14 @@ impl Server {
         listener: tokio::net::TcpListener,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), ServerError> {
+        self.serve_incoming(listener.into(), shutdown).await
+    }
+
+    async fn serve_incoming(
+        self,
+        incoming: tonic::transport::server::TcpIncoming,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), ServerError> {
         #[cfg(any(feature = "tls-rustls", feature = "tls-native"))]
         let tls_config = self.tls_config.clone();
 
@@ -656,18 +639,20 @@ impl Server {
         let parts = self.into_router_parts()?;
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
 
-        let incoming = close_silent_on_drop(tonic::transport::server::TcpIncoming::from(listener));
-
         let mut tonic = TonicServer::builder();
         #[cfg(any(feature = "tls-rustls", feature = "tls-native"))]
         if let Some(cfg) = tls_config {
             tonic = tonic.tls_config(cfg).map_err(ServerError::Transport)?;
         }
-        let serve = tonic
-            .add_routes(parts.routes)
-            .serve_with_incoming_shutdown(incoming, async {
+        let serve = serve_with_connection_shutdown(
+            tonic,
+            parts.routes,
+            incoming,
+            async {
                 let _ = cancel_rx.await;
-            });
+            },
+            "client server",
+        );
 
         serve_inner(
             parts.cancel_tx,
@@ -879,11 +864,7 @@ async fn await_watch_within_grace(
 /// Drive the gRPC `serve_future` against the leader-watch task, shared by
 /// [`Server::serve_with_shutdown`] and [`Server::serve_with_listener`].
 ///
-/// The two public methods differ only in how `serve_future` is assembled
-/// (address-bound via `serve_with_shutdown` vs listener-bound via
-/// `serve_with_incoming_shutdown`); everything downstream — the biased select,
-/// the cooperative-cancel path, and the drain/translate logic — is identical
-/// and lives here so a future change need only be made once.
+/// The serve future handles the connection drain after it receives the shutdown signal.
 ///
 /// `tonic_cancel_tx` is the cancellation half paired with the `serve_future`'s
 /// shutdown signal. Firing it begins tonic's graceful drain when either the
@@ -919,30 +900,26 @@ where
     S: Future<Output = Result<(), tonic::transport::Error>>,
 {
     let (watch_result, serve_result) = {
-        // The serve future owns the listener. Drop it before cleaning up the watch and heartbeat.
         tokio::pin!(serve_future, shutdown);
         tokio::select! {
             biased;
 
             watch_result = &mut watch_handle => {
                 let _ = tonic_cancel_tx.send(());
-                (Some(watch_result), drain_within_grace(serve_future, "client server").await)
+                (Some(watch_result), serve_future.await)
             }
-            serve_result = &mut serve_future => (None, Some(serve_result)),
+            serve_result = &mut serve_future => (None, serve_result),
             () = &mut shutdown => {
                 let _ = tonic_cancel_tx.send(());
-                let drain = drain_within_grace(serve_future, "client server");
-                tokio::pin!(drain);
                 tokio::select! {
                     biased;
-                    watch_result = &mut watch_handle => (Some(watch_result), drain.await),
-                    serve_result = &mut drain => (None, serve_result),
+                    watch_result = &mut watch_handle => (Some(watch_result), serve_future.await),
+                    serve_result = &mut serve_future => (None, serve_result),
                 }
             }
         }
     };
 
-    let serve_result = serve_result.unwrap_or(Ok(()));
     let outcome = if let Some(watch_result) = watch_result {
         combine_watch_and_drain(watch_result, serve_result)
     } else {
