@@ -66,7 +66,7 @@ enum Mode {
     /// and `remove` against the leader, and verifies the load stays live and
     /// monotone throughout. Distinct sentinel (`membership-soak: first GetTs
     /// ok`) so the orchestrator only begins the membership churn after load
-    /// is provably live. openraft-only — paxos returns `AdminError::Unsupported`.
+    /// is provably live. openraft-only — the file driver returns `AdminError::Unsupported`.
     /// The driver remains a pure observer; the orchestrator drives every
     /// membership transition over the loopback admin port via `kubectl exec`.
     MembershipSoak,

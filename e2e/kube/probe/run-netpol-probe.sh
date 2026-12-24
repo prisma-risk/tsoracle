@@ -10,7 +10,7 @@
 # is applied to a *separate* namespace from the chart's, so the chart's
 # NetworkPolicy `from:` rule (sibling-pod match) cannot match it — that is the
 # negative test we want. The chart-side NetworkPolicy is rendered for any HA
-# driver (openraft|paxos) with `networkPolicy.enabled=true` (the default;
+# driver (openraft) with `networkPolicy.enabled=true` (the default;
 # introduced by PR #452).
 #
 # Required env vars:

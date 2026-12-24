@@ -91,7 +91,7 @@ $ tsoracle</pre>
         </div>
         <div class="feature">
             <div class="feature__head">Pluggable consensus</div>
-            <p class="feature__body">Production openraft and OmniPaxos drivers included. One trait to back tsoracle with raft-rs, etcd, or your own replicated log.</p>
+            <p class="feature__body">Production openraft driver included. One trait to back tsoracle with raft-rs, etcd, or your own replicated log.</p>
         </div>
         <div class="feature">
             <div class="feature__head">gRPC client included</div>
@@ -155,7 +155,7 @@ server.serve_with_shutdown(addr, shutdown).await?;</code></pre>
 
 <section class="landing-section container-wide">
     <div class="landing-section__rule">── Hardening ──</div>
-    <p>tsoracle is tested with coverage-guided fuzzing on its postcard decoders, failpoint-driven crash tests on the storage and replication paths, and an in-process + multi-process stress harness covering both the openraft and OmniPaxos backends. Fuzz harnesses run nightly; the stress harness runs on every PR.</p>
+    <p>tsoracle is tested with coverage-guided fuzzing on its postcard decoders, failpoint-driven crash tests on the storage and replication paths, and an in-process + multi-process stress harness covering the openraft backend. Fuzz harnesses run nightly; the stress harness runs on every PR.</p>
     <p>Details: <a href="{{ config.extra.github_url }}/tree/main/crates/tsoracle-tests">crates/tsoracle-tests</a> · <a href="{{ config.extra.github_url }}/tree/main/fuzz">fuzz/</a></p>
 </section>
 

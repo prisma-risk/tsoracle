@@ -17,9 +17,9 @@ This roadmap captures direction at three horizons. Specific issues track in <htt
 
 ### Stability and operations
 
-- Transport-crate extraction: carve per-driver transport out of `tsoracle-standalone` into `tsoracle-transport-openraft` and `tsoracle-transport-paxos`.
+- Transport-crate extraction: carve the openraft peer transport out of `tsoracle-standalone` into `tsoracle-transport-openraft`.
 - Wire the mixed-version-soak Job into the kube-e2e orchestration so format-evolution soak runs alongside the existing acceptance lane.
-- Peer-listener secure-by-default in the binary layer (issue [#481](https://github.com/prisma-risk/tsoracle/issues/481)) — mirror the Helm chart's `tls.allowInsecurePeer` guard at the openraft `raft_addr` and paxos `peer_listen` call sites in the binary.
+- Peer-listener secure-by-default in the binary layer (issue [#481](https://github.com/prisma-risk/tsoracle/issues/481)) — mirror the Helm chart's `tls.allowInsecurePeer` guard at the openraft `raft_addr` call site in the binary.
 
 ### Contributor onboarding
 
@@ -44,10 +44,8 @@ This roadmap captures direction at three horizons. Specific issues track in <htt
 
 - File-driver hardening: more failpoint coverage, durability invariants, snapshot-publish correctness audit.
 - Continued zero-downtime format evolution under the framework shipped in PRs #454–#479.
-- Durable lease support for the OmniPaxos driver. The file and openraft drivers persist leases; paxos returns `UNIMPLEMENTED` for the lease RPCs via the inherited `LeasesUnsupported` default. Like dense sequences, a safe port needs the per-version codec discipline and an all-members activation gate, plus a stale-write fence for the full-set replacement.
-- Dense-sequence (`GetSeq`) support for the OmniPaxos driver — bring `paxos` to parity with `file` and `openraft`, which already serve gapless sequences. Paxos returns `UNIMPLEMENTED` today via the inherited `DenseUnsupported` default; adding it safely requires porting the per-version codec discipline and an all-members activation gate to paxos.
 
 ## Long term (12+ months)
 
-- Additional consensus backends (currently file, openraft, paxos — additional backends evaluated on demand).
+- Additional consensus backends (currently file, openraft — additional backends evaluated on demand).
 - Public conformance suite that downstream operators can run against any tsoracle deployment.

@@ -7,7 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [2.0.0](https://github.com/prisma-risk/tsoracle/compare/tsoracle-standalone-v1.5.2...tsoracle-standalone-v2.0.0) - 2026-12-08
+## [2.0.0](https://github.com/prisma-risk/tsoracle/compare/tsoracle-standalone-v1.5.2...tsoracle-standalone-v2.0.0) - 2026-12-23
+
+### Removed
+
+- [**breaking**] remove the paxos driver ([#776](https://github.com/prisma-risk/tsoracle/pull/776)). The `paxos` feature, `PaxosConfig` and `DriverConfig::Paxos` are removed. `tsoracle-standalone` 1.5.2 is the last version with the driver, and it stays on crates.io. `tsoracle-driver-paxos` 2.0.6 and `tsoracle-paxos-toolkit` 1.0.7 also stay on crates.io, but they get no more releases. A paxos cluster cannot change in place to `openraft`: the new timestamps can be equal to or lower than the old ones. Read [the note for operators](https://github.com/prisma-risk/tsoracle/blob/main/docs/deployment.md#the-paxos-driver-is-removed) before you upgrade a paxos cluster.
 
 ### Fixed
 

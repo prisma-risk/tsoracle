@@ -20,7 +20,7 @@ The allocator owns one piece of state: the high-water mark, an integer that no f
 
 ## ConsensusDriver trait
 
-In a replicated topology, the high-water mark must survive leader failover. The `ConsensusDriver` trait is the narrow interface tsoracle uses to talk to a replicated log; the production implementations back it with [openraft](https://github.com/databendlabs/openraft) and [omnipaxos](https://omnipaxos.com/), but a small trait surface lets you wire tsoracle into raft-rs, etcd's raft, or your service's own raft if you want to piggyback. Every high-water-mark advance is proposed through the trait; the new leader after a failover only hands out IDs above the last committed advance.
+In a replicated topology, the high-water mark must survive leader failover. The `ConsensusDriver` trait is the narrow interface tsoracle uses to talk to a replicated log; the production implementation backs it with [openraft](https://github.com/databendlabs/openraft), but a small trait surface lets you wire tsoracle into raft-rs, etcd's raft, or your service's own raft if you want to piggyback. Every high-water-mark advance is proposed through the trait; the new leader after a failover only hands out IDs above the last committed advance.
 
 {{ cluster_state(name="cluster-overview", title="A 3-node tsoracle cluster.") }}
 
@@ -38,7 +38,7 @@ A timestamp can skip values — its packed `physical_ms`/`logical` form resets t
 
 The difference that matters is **idempotency**. `get_ts` is idempotent: a timestamp grant the client never received is simply wasted, and the client can safely retry. A gapless advance cannot be wasted — the counter has already moved — so `get_seq` is non-idempotent by construction. If a request fails *after* it may have committed (a post-send timeout, an ambiguous transport error), the client cannot know whether the block was spent, and retrying risks a double-spend. The client surfaces that as a distinct `SeqUncertain` outcome rather than silently retrying; the caller reconciles (read the counter back, or tolerate a one-block gap) instead of guessing. This is the honest cost of gaplessness, and it is the one place the `get_seq` contract is deliberately weaker than `get_ts`.
 
-Sequence support is a property of the consensus driver. The file driver and the openraft (raft-replicated) driver implement it today; the OmniPaxos driver is on the roadmap. A driver that does not support dense sequences answers `get_seq` with `UNIMPLEMENTED` — never a disguised error — so the limitation is diagnosable at the first call.
+Sequence support is a property of the consensus driver. The file driver and the openraft (raft-replicated) driver implement it today. A driver that does not support dense sequences answers `get_seq` with `UNIMPLEMENTED` — never a disguised error — so the limitation is diagnosable at the first call.
 
 ## Read more
 

@@ -4,9 +4,9 @@ package tsoracle.admin.v1;
 
 // Runtime cluster-membership administration.
 //
-// Implemented only by the openraft driver; the paxos and file drivers return
+// Implemented only by the openraft driver; the file driver returns
 // `UNSUPPORTED` for every mutating RPC (ListMembers still works on all
-// drivers and reports a fixed view for paxos/file).
+// drivers and reports a fixed view for file).
 //
 // `AddLearner`, `Promote` and `RemoveNode` are leader-only. A non-leader
 // returns `ok=false`, `error=NOT_LEADER`, and — when known —
@@ -42,7 +42,7 @@ service MembershipAdmin {
   // outcome. Errors: NOT_LEADER, MEMBERS_BELOW_TARGET (gate rejection),
   // TARGET_OUT_OF_RANGE (target outside local binary's readable range),
   // MEMBERSHIP_CHANGED (apply-keyed no-op: gated set drifted by apply time),
-  // UNSUPPORTED (paxos/file), DRIVER. The `NOT_LEADER` response carries an
+  // UNSUPPORTED (file), DRIVER. The `NOT_LEADER` response carries an
   // empty `leader_admin_endpoint` (the underlying gate's `NotLeader` is a
   // unit variant); the operator (or shell orchestrator) re-issues against a
   // known leader rather than auto-redirecting.
@@ -50,8 +50,8 @@ service MembershipAdmin {
   // Report every current member's format-version capabilities (read-only,
   // answerable by any node). The openraft driver gathers tolerantly: an
   // unreachable member is returned with `reachable=false` and a detail
-  // string rather than failing the whole call. paxos/file return
-  // UNIMPLEMENTED (they have no format-migration surface).
+  // string rather than failing the whole call. The file driver returns
+  // UNIMPLEMENTED (it has no format-migration surface).
   rpc ReportCapabilities(ReportCapabilitiesRequest) returns (CapabilityReport);
 }
 
@@ -151,7 +151,7 @@ enum AdminErrorKind {
   // Mutating RPC reached a follower. `leader_admin_endpoint` carries the
   // leader's admin port when this node knows it.
   ADMIN_ERROR_KIND_NOT_LEADER = 1;
-  // This driver does not implement runtime membership changes (paxos, file).
+  // This driver does not implement runtime membership changes (file).
   ADMIN_ERROR_KIND_UNSUPPORTED = 2;
   // `Promote` against an id that is not in the current membership.
   ADMIN_ERROR_KIND_NOT_MEMBER = 3;

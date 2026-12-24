@@ -161,12 +161,12 @@ fn fence_observes_follower_transition_during_unbounded_transient_retry() {
 
 #[test]
 fn sustained_leader_churn_never_exits_watch_loop() {
-    // #204: under paxos's frequent leader churn, every new election opens a
-    // volatile window where the first fence persist can fail as a transient
-    // append error. The earlier behavior exhausted the fence's retry budget and
-    // let the watch loop return Err, poisoning serving. This pins *sustained*
-    // oscillation: several Leader -> Follower -> Leader cycles, each opening with
-    // a transient fence burst, asserting the watch task survives every cycle.
+    // #204: under frequent leader churn, every new election opens a volatile
+    // window where the first fence persist can fail as a transient append error.
+    // The earlier behavior exhausted the fence's retry budget and let the watch
+    // loop return Err, poisoning serving. This pins *sustained* oscillation:
+    // several Leader -> Follower -> Leader cycles, each opening with a transient
+    // fence burst, asserting the watch task survives every cycle.
     const BURST: usize = 3;
     const CYCLES: u128 = 4;
 
@@ -249,10 +249,10 @@ fn sustained_leader_churn_never_exits_watch_loop() {
 }
 
 /// Returns `TransientDriver` from every `persist_high_water` while latched,
-/// modelling a driver (e.g. the paxos host) that reports leadership loss as a
-/// transient append failure rather than `NotLeader`. Leadership events and
-/// `load_high_water` delegate to the inner driver. Copied from
-/// `leadership_churn.rs` (test binaries can't share a non-`common` module).
+/// modelling a driver that reports leadership loss as a transient append failure
+/// rather than `NotLeader`. Leadership events and `load_high_water` delegate to
+/// the inner driver. Copied from `leadership_churn.rs` (test binaries can't share
+/// a non-`common` module).
 struct LatchingTransientDriver {
     inner: Arc<InMemoryDriver>,
     fail_persists: AtomicBool,
