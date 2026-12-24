@@ -4,6 +4,12 @@ All notable changes to this crate are documented in this file. The format is bas
 
 ## [Unreleased]
 
+## [1.3.6](https://github.com/prisma-risk/tsoracle/compare/tsoracle-client-v1.3.5...tsoracle-client-v1.3.6) - 2026-12-24
+
+### Fixed
+
+- *(client)* wait for the next leader during an election ([#777](https://github.com/prisma-risk/tsoracle/pull/777)). Timestamp and sequence calls failed at once with "not leader" while the cluster elected a leader. They now wait and ask again until `RetryPolicy::overall_deadline`, which counts from the start of each call. Upgrade the servers before the clients: the openraft server of `tsoracle` 2.4.0 and older versions, and `tsoracle-driver-openraft` 2.4.1 and older versions, can answer "not leader" to a sequence call after the advance entered the log. A new client can then leave a hole in a sequence, and never a repeated value.
+
 ## [1.3.5](https://github.com/prisma-risk/tsoracle/compare/tsoracle-client-v1.3.4...tsoracle-client-v1.3.5) - 2026-10-01
 
 ### Other
