@@ -1042,15 +1042,6 @@ mod tests {
     use super::peer_dial::{PeerDial, PeerDials};
     use super::*;
 
-    #[tokio::test]
-    async fn pool_key_distinguishes_addr_changes() {
-        // Same NodeId, different addr, must not collide in the pool.
-        let mut map: HashMap<(u64, String), u8> = HashMap::new();
-        map.insert((1, "old:1".to_string()), 0);
-        assert!(!map.contains_key(&(1, "new:1".to_string())));
-        assert!(map.contains_key(&(1, "old:1".to_string())));
-    }
-
     /// A dial that never ends. The tests use it only for its identity.
     fn new_dial() -> PeerDial {
         futures::future::pending().boxed().shared()

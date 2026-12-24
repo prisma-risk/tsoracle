@@ -146,7 +146,7 @@ async fn silent_address(on: &str) -> SilentAddress {
     let addr = socket.local_addr().unwrap();
     let listener = socket.listen(0).unwrap();
     let mut queued = Vec::new();
-    while let Ok(stream) = timeout(Duration::from_millis(500), TcpStream::connect(addr)).await {
+    while let Ok(stream) = timeout(Duration::from_secs(3), TcpStream::connect(addr)).await {
         queued.push(stream.unwrap());
     }
     SilentAddress {
@@ -160,6 +160,7 @@ async fn silent_address(on: &str) -> SilentAddress {
 /// It runs as one task, whatever the number of connections.
 struct TarPit {
     addr: SocketAddr,
+    accepted: Arc<AtomicUsize>,
     /// Connections that sent at least one byte.
     greeted: Arc<AtomicUsize>,
     closed: Arc<AtomicUsize>,
@@ -168,8 +169,10 @@ struct TarPit {
 async fn tar_pit() -> TarPit {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
     let greeted = Arc::new(AtomicUsize::new(0));
     let closed = Arc::new(AtomicUsize::new(0));
+    let count = accepted.clone();
     let counters = (greeted.clone(), closed.clone());
     tokio::spawn(async move {
         let mut connections = FuturesUnordered::new();
@@ -177,6 +180,7 @@ async fn tar_pit() -> TarPit {
             tokio::select! {
                 accepted = listener.accept() => {
                     let (mut stream, _) = accepted.unwrap();
+                    count.fetch_add(1, Ordering::SeqCst);
                     let (greeted, closed) = counters.clone();
                     connections.push(async move {
                         let mut buffer = [0; 1024];
@@ -195,12 +199,18 @@ async fn tar_pit() -> TarPit {
     });
     TarPit {
         addr,
+        accepted,
         greeted,
         closed,
     }
 }
 
 impl TarPit {
+    /// Connections that the client did not close.
+    fn open(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst) - self.closed()
+    }
+
     fn greeted(&self) -> usize {
         self.greeted.load(Ordering::SeqCst)
     }
@@ -316,9 +326,13 @@ impl RaftPeerService for Peer {
 /// handshake slow, and it can stop all existing connections without a FIN or an RST.
 struct Relay {
     addr: SocketAddr,
+    accepted: Arc<AtomicUsize>,
+    /// Connections that the client closed.
+    closed: Arc<AtomicUsize>,
     greeted: Arc<AtomicUsize>,
     traffic: Arc<Traffic>,
-    opened: watch::Sender<bool>,
+    /// Connections with a smaller number are not held.
+    open_below: watch::Sender<usize>,
     /// Connections with a smaller number are silent.
     silent_below: watch::Sender<usize>,
 }
@@ -335,36 +349,54 @@ impl Relay {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay = Relay {
             addr: listener.local_addr().unwrap(),
+            accepted: Arc::new(AtomicUsize::new(0)),
+            closed: Arc::new(AtomicUsize::new(0)),
             greeted: Arc::new(AtomicUsize::new(0)),
             traffic: Arc::new(Traffic {
                 sent: AtomicUsize::new(0),
                 answered: AtomicUsize::new(0),
                 last: StdMutex::new(std::time::Instant::now()),
             }),
-            opened: watch::Sender::new(true),
+            open_below: watch::Sender::new(usize::MAX),
             silent_below: watch::Sender::new(0),
         };
+        let accepted = relay.accepted.clone();
+        let closed = relay.closed.clone();
         let greeted = relay.greeted.clone();
         let traffic = relay.traffic.clone();
-        let opened = relay.opened.subscribe();
+        let open_below = relay.open_below.subscribe();
         let silent = relay.silent_below.subscribe();
         tokio::spawn(async move {
-            let mut accepted = 0;
             loop {
-                let (client, _) = listener.accept().await.unwrap();
-                let number = accepted;
-                accepted += 1;
+                let (mut client, _) = listener.accept().await.unwrap();
+                let number = accepted.fetch_add(1, Ordering::SeqCst);
+                let closed = closed.clone();
                 let greeted = greeted.clone();
                 let traffic = traffic.clone();
-                let mut opened = opened.clone();
+                let mut open_below = open_below.clone();
                 let mut silent = silent.clone();
                 tokio::spawn(async move {
                     client.readable().await.unwrap();
                     greeted.fetch_add(1, Ordering::SeqCst);
-                    if opened.wait_for(|opened| *opened).await.is_err() {
-                        return;
+                    let mut held = Vec::new();
+                    loop {
+                        tokio::select! {
+                            opened = open_below.wait_for(|below| number < *below) => {
+                                if opened.is_err() {
+                                    return;
+                                }
+                                break;
+                            }
+                            read = client.read_buf(&mut held) => {
+                                if !matches!(read, Ok(count) if count > 0) {
+                                    closed.fetch_add(1, Ordering::SeqCst);
+                                    return;
+                                }
+                            }
+                        }
                     }
-                    let peer = TcpStream::connect(peer).await.unwrap();
+                    let mut peer = TcpStream::connect(peer).await.unwrap();
+                    peer.write_all(&held).await.unwrap();
                     let (mut from_client, mut to_client) = client.into_split();
                     let (mut from_peer, mut to_peer) = peer.into_split();
                     let up = relay_bytes(&mut from_client, &mut to_peer, |count| {
@@ -376,7 +408,10 @@ impl Relay {
                         traffic.answered.store(sent, Ordering::SeqCst);
                     });
                     let is_silent = tokio::select! {
-                        () = up => false,
+                        () = up => {
+                            closed.fetch_add(1, Ordering::SeqCst);
+                            false
+                        }
                         () = down => false,
                         stopped = silent.wait_for(|below| number < *below) => stopped.is_ok(),
                     };
@@ -395,12 +430,23 @@ impl Relay {
         self.greeted.load(Ordering::SeqCst)
     }
 
+    /// The number of connections that the client did not close.
+    fn open_connections(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst) - self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Keep the bytes of each connection that is not open yet.
     fn hold(&self) {
-        self.opened.send_replace(false);
+        self.open_below(self.accepted.load(Ordering::SeqCst));
     }
 
     fn open(&self) {
-        self.opened.send_replace(true);
+        self.open_below(usize::MAX);
+    }
+
+    /// Pass the bytes of the connections with a smaller number. The first one has the number 0.
+    fn open_below(&self, number: usize) {
+        self.open_below.send_replace(number);
     }
 
     /// Stop each existing connection. A later connection works.
@@ -491,6 +537,18 @@ fn never() -> futures::future::Pending<ReplicationClosed> {
     futures::future::pending()
 }
 
+/// Make `count` short calls that each start one more dial, while no dial connects. `reached` is the
+/// number of dials that got to the point where they hang.
+async fn hanging_dials(net: &mut PeerNetwork, count: usize, reached: impl Fn() -> usize) {
+    let before = reached();
+    for number in 1..=count {
+        let may_advance = || reached() == before + number;
+        let (result, _) = run_clock(heartbeat(net, HEARTBEAT), STEP, may_advance).await;
+        assert_unreachable(result);
+        tokio::time::advance(Duration::from_millis(900)).await;
+    }
+}
+
 #[track_caller]
 fn assert_unreachable<T: std::fmt::Debug>(result: Result<T, RPCError<TypeConfig>>) {
     assert!(
@@ -571,7 +629,7 @@ async fn each_call_to_an_address_that_answers_no_syn_ends_at_its_own_limit() {
 }
 
 /// A TLS handshake that gets no answer does not end by itself. The calls end at their limits, and
-/// each dial ends after [`PEER_DIAL_TIMEOUT`], so the number of open sockets has a limit.
+/// each dial ends 30 s after its start, so the number of open sockets does not grow.
 #[tokio::test]
 async fn a_tls_handshake_without_an_answer_ends_at_the_dial_limit() {
     let tls = tls();
@@ -594,37 +652,38 @@ async fn a_tls_handshake_without_an_answer_ends_at_the_dial_limit() {
     let pit = tar_pit().await;
     let mut net = lone_network(Some(tls.client.clone()), pit.addr).await;
     let from = Instant::now();
-    while pit.closed() == 0 {
+    while from.elapsed() < Duration::from_secs(90) {
+        // Each call starts one dial, at least 1150 ms after the one before it. That is 27 dials in
+        // 30 s, and the last one to end can wait for the next call.
+        hanging_dials(&mut net, 1, || pit.greeted()).await;
+        wait_until("the end of the old dials", || pit.open() <= 28).await;
         assert!(
-            from.elapsed() < PEER_DIAL_TIMEOUT + Duration::from_secs(5),
-            "the first dial never ends"
+            pit.closed() == 0 || from.elapsed() >= Duration::from_secs(30),
+            "a dial ended before its limit"
         );
-        let call = heartbeat(&mut net, Duration::from_secs(1));
-        let (result, _) = run_clock(call, 2 * STEP, || pit.greeted() >= 1).await;
-        assert_unreachable(result);
     }
-    assert!(from.elapsed() >= PEER_DIAL_TIMEOUT);
-    let limit = PEER_DIAL_TIMEOUT.as_millis() / PEER_NEXT_DIAL_AFTER.as_millis() + 1;
-    assert!((pit.greeted() - pit.closed()) as u128 <= limit);
 }
 
-/// A snapshot waits [`SNAPSHOT_DIAL_TIMEOUT`] for a connection in total, also when it joins an older
-/// dial and starts others beside it.
+/// A snapshot waits [`SNAPSHOT_DIAL_TIMEOUT`] for a connection in total, also when it joins an
+/// older dial and starts others beside it.
 #[tokio::test]
 async fn a_snapshot_that_joins_an_older_dial_has_one_limit_for_all_dials() {
     let tls = tls();
     let pit = tar_pit().await;
     let mut net = lone_network(Some(tls.client), pit.addr).await;
     let _clock = stop_clock();
+    let from = Instant::now();
     let call = heartbeat(&mut net, HEARTBEAT);
     let (result, _) = run_clock(call, STEP, || pit.greeted() == 1).await;
     assert_unreachable(result);
 
     let call = snapshot(&mut net, 100, never());
-    let (result, took) = run_clock(call, STEP, || true).await;
+    // The clock waits for the sockets: there is more than one dial for each second.
+    let may_advance = || pit.greeted() as f64 >= from.elapsed().as_secs_f64();
+    let (result, took) = run_clock(call, STEP, may_advance).await;
     assert_snapshot_unreachable(result);
-    assert!(pit.greeted() >= 2, "the snapshot dials again");
     assert_limit(took, SNAPSHOT_DIAL_TIMEOUT);
+    assert!(pit.greeted() >= 10, "the snapshot dials each 0.9 s");
 }
 
 /// A dial makes progress only while a call waits for it. When no call came for a long time, the
@@ -675,6 +734,45 @@ async fn a_dial_that_outlasts_its_call_is_continued_by_the_next_call() {
     assert_eq!(relay.greeted(), 1, "each heartbeat continued the same dial");
 }
 
+/// The same for a handshake of some seconds. The later calls start more dials, but the first one
+/// stays and connects. The dials that lose leave no socket and no task.
+#[tokio::test]
+async fn a_slow_handshake_completes_although_later_dials_started() {
+    let tls = tls();
+    let (peer, addr) = Peer::serve(Some(tls.server)).await;
+    let relay = Relay::to(addr).await;
+    let mut factory = factory(Some(tls.client));
+    let mut other = network(&mut factory, 3, relay.addr).await;
+    let mut net = network(&mut factory, 2, relay.addr).await;
+    let _clock = stop_clock();
+    let before = alive_tasks();
+    without_time(heartbeat(&mut other, HEARTBEAT))
+        .await
+        .unwrap();
+    let of_one_connection = alive_tasks() - before;
+
+    relay.hold();
+    let from = Instant::now();
+    hanging_dials(&mut net, 5, || relay.greeted() - 1).await;
+    assert!(from.elapsed() > Duration::from_secs(5));
+    assert_eq!(relay.open_connections(), 6);
+
+    // Only the oldest dial of this peer can go on.
+    relay.open_below(2);
+    without_time(heartbeat(&mut net, HEARTBEAT)).await.unwrap();
+    assert_eq!(peer.calls(), 2);
+    wait_until("the end of the other dials", || {
+        relay.open_connections() == 2
+    })
+    .await;
+    wait_until("the end of their tasks", || {
+        alive_tasks() <= before + 2 * of_one_connection
+    })
+    .await;
+    without_time(heartbeat(&mut net, HEARTBEAT)).await.unwrap();
+    assert_eq!(peer.calls(), 3);
+}
+
 /// Calls at one time share a dial, also when the call that started it stops before the others.
 #[tokio::test]
 async fn concurrent_calls_share_one_dial() {
@@ -701,7 +799,7 @@ async fn concurrent_calls_share_one_dial() {
             .map(|net| heartbeat(net, Duration::from_secs(20))),
     );
     let calls = async { tokio::join!(stops_early, stay) };
-    let may_advance = || relay.greeted() == 1 && !*relay.opened.borrow();
+    let may_advance = || relay.greeted() == 1 && *relay.open_below.borrow() == 0;
     let ((stopped, stayed), _) = run_clock(calls, STEP, may_advance).await;
     assert_unreachable(stopped);
     for result in stayed {
@@ -781,10 +879,11 @@ async fn calls_that_joined_a_failed_dial_share_a_new_one() {
     .boxed()
     .shared();
     let key = nets[0].pool_key();
+    // Stop the clock first, or the old dial can already be so old that the calls start a new one.
+    let _clock = stop_clock();
     let mut dials = PeerDials::new();
     dials.add(old);
     factory.pool.lock().await.insert(key, dials);
-    let _clock = stop_clock();
 
     let mut calls = pin!(futures::future::join_all(
         nets.iter_mut().map(|net| heartbeat(net, HEARTBEAT))
@@ -941,6 +1040,26 @@ async fn a_silent_peer_does_not_delay_a_call_to_a_different_peer() {
     assert_eq!(peer.calls(), 3);
 }
 
+/// A peer that gets a new address in the membership has a new connection. The calls to the new
+/// address must not use the connection to the old one.
+#[tokio::test]
+async fn a_peer_with_a_changed_address_gets_its_own_connection() {
+    let (old, old_addr) = Peer::serve(None).await;
+    let (new, new_addr) = Peer::serve(None).await;
+    let mut factory = factory(None);
+    let mut to_old = network(&mut factory, 2, old_addr).await;
+    let mut to_new = network(&mut factory, 2, new_addr).await;
+    let _clock = stop_clock();
+
+    without_time(heartbeat(&mut to_old, HEARTBEAT))
+        .await
+        .unwrap();
+    without_time(heartbeat(&mut to_new, HEARTBEAT))
+        .await
+        .unwrap();
+    assert_eq!((old.calls(), new.calls()), (1, 1));
+}
+
 // ---------------------------------------------------------------------------
 // A connection that goes silent.
 // ---------------------------------------------------------------------------
@@ -1069,8 +1188,8 @@ async fn a_snapshot_that_gets_no_answer_ends_at_its_limit() {
 // The end of a call and of a node.
 // ---------------------------------------------------------------------------
 
-/// The dial has no task of its own. A call that is dropped during the dial leaves only the socket
-/// in the pool, and that closes with the pool.
+/// A dial has no task of its own. A call that is dropped during its dial leaves only the socket in
+/// the pool. The sockets of all dials close with the pool.
 #[tokio::test]
 async fn a_call_dropped_during_the_dial_leaves_no_task() {
     let tls = tls();
@@ -1084,8 +1203,12 @@ async fn a_call_dropped_during_the_dial_leaves_no_task() {
         () = wait_until("a dial", || pit.greeted() == 1) => {}
     }
     assert_eq!(alive_tasks(), before);
+    tokio::time::advance(PEER_NEXT_DIAL_AFTER).await;
+    hanging_dials(&mut net, 3, || pit.greeted()).await;
+    assert_eq!(pit.open(), 4);
+    assert_eq!(alive_tasks(), before);
     drop((net, factory));
-    wait_until("the end of the dial", || pit.closed() == 1).await;
+    wait_until("the end of the dials", || pit.open() == 0).await;
     assert_eq!(alive_tasks(), before);
 }
 
@@ -1134,7 +1257,8 @@ async fn the_cancel_of_a_snapshot_ends_its_dial() {
     assert_eq!(alive_tasks(), before);
 }
 
-/// A node that shuts down while it dials its peers leaves no task and no socket. The clock runs.
+/// A node that shuts down with more than one dial to each peer leaves no task and no socket. The
+/// clock runs.
 #[tokio::test]
 async fn a_node_that_shuts_down_during_a_dial_leaves_no_task() {
     use crate::config::{MemberAddr, OpenraftConfig, PeerTlsConfig, RaftTuning};
@@ -1177,10 +1301,10 @@ async fn a_node_that_shuts_down_during_a_dial_leaves_no_task() {
     let node = crate::build_openraft_with_listeners(config, listener, None)
         .await
         .unwrap();
-    wait_until("a dial to both peers", || pit.greeted() >= 2).await;
+    wait_until("three elections", || pit.greeted() >= 6).await;
 
     timeout(REAL_LIMIT, node.shutdown()).await.unwrap();
-    wait_until("the end of each dial", || pit.closed() >= pit.greeted()).await;
+    wait_until("the end of each dial", || pit.open() == 0).await;
     wait_until("the end of each task", || alive_tasks() == before).await;
 }
 
@@ -1369,6 +1493,10 @@ impl NameServer {
     /// The name. It is in the certificates of the tests and is not an address.
     const NAME: &str = "localhost";
 
+    /// Real time for each step of the clock while a test waits for a new lookup. Two seconds of the
+    /// clock thus give the thread of the lookup two seconds of real time.
+    const THREAD_START: Duration = Duration::from_millis(50);
+
     fn at(addr: SocketAddr, away: bool) -> Self {
         let state = NameServerState {
             addr,
@@ -1393,6 +1521,14 @@ impl NameServer {
 
     fn hanging(&self) -> usize {
         self.state.0.lock().unwrap().hanging
+    }
+
+    /// False after a lookup that did not hang. Before each look, the thread of a new lookup has
+    /// time to start.
+    fn no_answer_yet(&self) -> bool {
+        std::thread::sleep(Self::THREAD_START);
+        let state = self.state.0.lock().unwrap();
+        state.asked == state.hanging
     }
 
     fn factory(&self, tls: Option<ClientTlsConfig>) -> PeerFactory {
@@ -1433,15 +1569,16 @@ const VOTE: Duration = Duration::from_secs(1);
 const ELECTION: Duration = Duration::from_millis(1500);
 
 /// Call the peer as a node without a leader does, until it answers. Returns the simulated time.
-/// `each_step` runs before each step of the clock.
-async fn time_to_an_answer(net: &mut PeerNetwork, each_step: impl Fn(Duration)) -> Duration {
+/// `may_advance` gets this time before each step of the clock. It stops the clock when the network
+/// has all that a connection needs, so a slow machine does not make the time longer.
+async fn time_to_an_answer(
+    net: &mut PeerNetwork,
+    may_advance: impl Fn(Duration) -> bool,
+) -> Duration {
     let from = Instant::now();
     loop {
         let election = Instant::now();
-        let may_advance = || {
-            each_step(from.elapsed());
-            true
-        };
+        let may_advance = || may_advance(from.elapsed());
         let (result, _) = run_clock(heartbeat(net, VOTE), STEP, may_advance).await;
         if result.is_ok() {
             return from.elapsed();
@@ -1462,6 +1599,7 @@ async fn an_election_does_not_wait_for_a_lookup_that_hangs() {
         if names.asked() == 1 {
             names.change(|state| state.away = false);
         }
+        names.no_answer_yet()
     })
     .await;
     assert!(took < 2 * ELECTION, "the peer got its call after {took:?}");
@@ -1479,6 +1617,7 @@ async fn an_election_after_the_name_server_is_back_reaches_the_peer() {
     let _clock = stop_clock();
     let took = time_to_an_answer(&mut net, |elapsed| {
         names.change(|state| state.away = elapsed < AWAY);
+        elapsed < AWAY || names.no_answer_yet()
     })
     .await;
     assert!(
@@ -1501,6 +1640,7 @@ async fn a_slow_lookup_connects_although_later_dials_started() {
         if elapsed >= SLOW {
             names.change(|state| state.released = 1);
         }
+        elapsed < SLOW
     })
     .await;
     assert!(
@@ -1523,11 +1663,177 @@ async fn the_lookups_that_hang_have_a_limit() {
         let (result, _) = run_clock(heartbeat(&mut net, VOTE), 5 * STEP, || true).await;
         assert_unreachable(result);
     }
+    wait_until("all lookups", || names.hanging() >= PEER_MAX_LOOKUPS).await;
     assert_eq!(names.asked(), PEER_MAX_LOOKUPS);
-    assert_eq!(names.hanging(), PEER_MAX_LOOKUPS);
 
     names.change(|state| (state.away, state.released) = (false, usize::MAX));
     without_time(heartbeat(&mut net, VOTE)).await.unwrap();
+}
+
+/// While no dial connects, a call that waits starts one more dial each time that the newest one is
+/// 0.9 s old, and not earlier.
+#[tokio::test]
+async fn a_call_starts_one_more_dial_each_900_ms() {
+    let (_peer, addr) = Peer::serve(None).await;
+    let names = NameServer::at(addr, true);
+    let mut net = names.network(None, addr.port()).await;
+    let _clock = stop_clock();
+    let mut call = pin!(heartbeat(&mut net, Duration::from_secs(20)));
+    for number in 1..=5 {
+        let more = async {
+            wait_until("one more lookup", || names.asked() == number).await;
+            tokio::time::advance(Duration::from_millis(890)).await;
+            for _ in 0..10 {
+                real_pause().await;
+            }
+            assert_eq!(names.asked(), number, "a dial started too early");
+            // One timer tick more than 0.9 s after the start of the newest dial.
+            tokio::time::advance(Duration::from_millis(11)).await;
+        };
+        tokio::select! {
+            result = &mut call => panic!("no lookup ends: {result:?}"),
+            () = more => {}
+        }
+    }
+}
+
+/// A dial has 30 s. A lookup that ends shortly before that still connects, although many dials
+/// started after it. A lookup that ends later does not.
+#[tokio::test]
+async fn a_lookup_that_ends_within_30_s_connects() {
+    for (answer_at, connects) in [(28, true), (31, false)] {
+        let answer_at = Duration::from_secs(answer_at);
+        let (peer, addr) = Peer::serve(None).await;
+        let names = NameServer::at(addr, true);
+        let mut net = names.network(None, addr.port()).await;
+        let clock = stop_clock();
+        let from = Instant::now();
+        while from.elapsed() < answer_at {
+            let call = heartbeat(&mut net, Duration::from_secs(1));
+            let (result, _) = run_clock(call, 2 * STEP, || names.asked() >= 1).await;
+            assert_unreachable(result);
+        }
+        assert!(from.elapsed() < answer_at + Duration::from_millis(1500));
+        names.change(|state| state.released = 1);
+        if connects {
+            without_time(heartbeat(&mut net, VOTE)).await.unwrap();
+        } else {
+            // The place of the first lookup is free, so one more can start. It also hangs.
+            let call = heartbeat(&mut net, VOTE);
+            let (result, _) = run_clock(call, STEP, || names.asked() == 25).await;
+            assert_unreachable(result);
+        }
+        assert_eq!(peer.calls(), usize::from(connects));
+        drop(clock);
+        tokio::time::resume();
+    }
+}
+
+/// The first dial that connects is the connection of all calls. The lookups of the other dials end
+/// later, and they must not lead to a second connection.
+#[tokio::test]
+async fn a_lookup_that_ends_after_the_connect_opens_no_socket() {
+    let (peer, addr) = Peer::serve(None).await;
+    let relay = Relay::to(addr).await;
+    let names = NameServer::at(relay.addr, true);
+    let mut net = names.network(None, relay.addr.port()).await;
+    let _clock = stop_clock();
+    hanging_dials(&mut net, 3, || names.hanging()).await;
+    names.change(|state| state.away = false);
+    without_time(heartbeat(&mut net, HEARTBEAT)).await.unwrap();
+    let tasks = alive_tasks();
+
+    names.change(|state| state.released = usize::MAX);
+    wait_until("the end of the lookups", || names.hanging() == 0).await;
+    for _ in 0..10 {
+        without_time(heartbeat(&mut net, HEARTBEAT)).await.unwrap();
+        real_pause().await;
+    }
+    assert_eq!(peer.calls(), 11);
+    assert_eq!(names.asked(), 4);
+    assert_eq!(relay.accepted.load(Ordering::SeqCst), 1);
+    wait_until("no more tasks", || alive_tasks() <= tasks).await;
+}
+
+/// The transport stops while lookups hang. It leaves no task, and a lookup that ends after that
+/// opens no socket.
+#[tokio::test]
+async fn a_lookup_that_ends_after_the_shutdown_opens_no_socket() {
+    let (_peer, addr) = Peer::serve(None).await;
+    let relay = Relay::to(addr).await;
+    let names = NameServer::at(relay.addr, true);
+    let mut net = names.network(None, relay.addr.port()).await;
+    let _clock = stop_clock();
+    let before = alive_tasks();
+    hanging_dials(&mut net, 3, || names.hanging()).await;
+    assert_eq!(alive_tasks(), before);
+
+    drop(net);
+    names.change(|state| state.released = usize::MAX);
+    wait_until("the end of the lookups", || names.hanging() == 0).await;
+    for _ in 0..10 {
+        real_pause().await;
+    }
+    assert_eq!(relay.accepted.load(Ordering::SeqCst), 0);
+    assert_eq!(alive_tasks(), before);
+}
+
+/// All 24 places for lookups of a peer are in use, and no lookup ends. Each vote to it then ends at
+/// its deadline. A different peer has its own places. When one of the lookups ends, the next vote
+/// reaches the peer.
+#[tokio::test]
+async fn a_peer_with_all_lookups_in_use_costs_a_vote_its_deadline_only() {
+    let (peer, addr) = Peer::serve(None).await;
+    let names = NameServer::at(addr, true);
+    let mut factory = names.factory(None);
+    let name = format!("{}:{}", NameServer::NAME, addr.port());
+    let mut net = network(&mut factory, 2, &name).await;
+    let mut other = network(&mut factory, 3, &name).await;
+    let _clock = stop_clock();
+    hanging_dials(&mut net, 24, || names.hanging()).await;
+
+    names.change(|state| state.away = false);
+    for _ in 0..5 {
+        let (result, took) = run_clock(heartbeat(&mut net, VOTE), STEP, || true).await;
+        assert_unreachable(result);
+        assert_limit(took, VOTE);
+    }
+    assert_eq!(names.asked(), 24);
+    without_time(heartbeat(&mut other, VOTE)).await.unwrap();
+    assert_eq!((names.asked(), peer.calls()), (25, 1));
+
+    names.change(|state| state.released = 1);
+    without_time(heartbeat(&mut net, VOTE)).await.unwrap();
+    assert_eq!(peer.calls(), 2);
+}
+
+/// The pool keeps the entry of a removed peer while one of its lookups hangs, because the entry has
+/// the limit for them. It goes when the lookup ends.
+#[tokio::test]
+async fn a_removed_peer_leaves_the_pool_with_its_last_lookup() {
+    let (_peer, addr) = Peer::serve(None).await;
+    let names = NameServer::at(addr, true);
+    let mut factory = names.factory(None);
+    let name = format!("{}:{}", NameServer::NAME, addr.port());
+    let mut removed = network(&mut factory, 2, name).await;
+    let mut other = network(&mut factory, 3, addr).await;
+    let _clock = stop_clock();
+    hanging_dials(&mut removed, 3, || names.hanging()).await;
+    tokio::time::advance(PEER_DIAL_TIMEOUT).await;
+    without_time(heartbeat(&mut other, HEARTBEAT))
+        .await
+        .unwrap();
+    assert_eq!(factory.pool.lock().await.len(), 2);
+
+    names.change(|state| state.released = usize::MAX);
+    let begun = std::time::Instant::now();
+    while factory.pool.lock().await.len() > 1 {
+        assert!(begun.elapsed() < REAL_LIMIT, "the entry stays in the pool");
+        real_pause().await;
+        without_time(heartbeat(&mut other, HEARTBEAT))
+            .await
+            .unwrap();
+    }
 }
 
 /// A frozen peer completes TCP and not TLS. When it comes back at a new address, the next election
@@ -1550,6 +1856,8 @@ async fn an_election_does_not_wait_for_a_handshake_that_hangs() {
         if names.asked() == 1 {
             names.change(|state| state.addr = new_addr);
         }
+        std::thread::sleep(NameServer::THREAD_START);
+        names.asked() < 2
     })
     .await;
     assert!(took < 2 * ELECTION, "the peer got its call after {took:?}");
@@ -1562,8 +1870,8 @@ async fn an_election_does_not_wait_for_a_handshake_that_hangs() {
     without_time(end).await.unwrap();
 }
 
-/// A pooled connection ends, and the TLS handshake of the reconnect gets no answer. The call ends at
-/// its deadline, and the reconnect at the limit of a dial: it leaves no socket.
+/// A pooled connection ends, and the TLS handshake of the reconnect gets no answer. The call ends
+/// at its deadline, and the reconnect at the limit of a dial: it leaves no socket.
 #[tokio::test]
 async fn a_reconnect_that_hangs_ends_at_the_dial_limit() {
     let tls = tls();
@@ -1612,10 +1920,10 @@ async fn a_reconnect_that_hangs_ends_at_the_dial_limit() {
     );
 }
 
-/// A peer that leaves the membership during its dial gets no more calls. The next call to a
-/// different peer, after the limit of the dial, frees its socket.
+/// A peer that leaves the membership during its dials gets no more calls. The next call to a
+/// different peer, after the limit of the dials, frees their sockets.
 #[tokio::test]
-async fn the_dial_of_a_removed_peer_does_not_stay_in_the_pool() {
+async fn the_dials_of_a_removed_peer_do_not_stay_in_the_pool() {
     let tls = tls();
     let pit = tar_pit().await;
     let (_peer, addr) = Peer::serve(Some(tls.server)).await;
@@ -1623,14 +1931,13 @@ async fn the_dial_of_a_removed_peer_does_not_stay_in_the_pool() {
     let mut removed = network(&mut factory, 2, pit.addr).await;
     let mut other = network(&mut factory, 3, addr).await;
     let _clock = stop_clock();
-    let call = heartbeat(&mut removed, HEARTBEAT);
-    let (result, _) = run_clock(call, STEP, || pit.greeted() == 1).await;
-    assert_unreachable(result);
+    hanging_dials(&mut removed, 3, || pit.greeted()).await;
+    assert_eq!(pit.open(), 3);
 
     tokio::time::advance(PEER_DIAL_TIMEOUT).await;
     without_time(heartbeat(&mut other, HEARTBEAT))
         .await
         .unwrap();
-    wait_until("the end of the dial", || pit.closed() == 1).await;
+    wait_until("the end of the dials", || pit.open() == 0).await;
     assert_eq!(factory.pool.lock().await.len(), 1);
 }
