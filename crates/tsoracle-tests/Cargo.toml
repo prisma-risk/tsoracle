@@ -21,6 +21,21 @@ metrics = ["tsoracle-client/metrics", "dep:metrics", "dep:metrics-util", "dep:to
 dst = ["dep:turmoil", "dep:tsoracle-server-testkit", "dep:tsoracle-consensus", "dep:async-trait", "tsoracle-server/test-fakes"]
 # End-to-end tests that run the real server on an in-process openraft node. Off by default because it builds rocksdb; `--all-features` in CI turns it on.
 openraft = ["dep:tsoracle-standalone", "dep:tsoracle-consensus", "dep:tempfile", "dep:tokio-stream"]
+# Tests of a leader without a quorum on every driver. They start clusters in one process with the
+# network fakes of the toolkit.
+stale-leader = [
+    "openraft",
+    "tsoracle-server/test-fakes",
+    "dep:async-trait",
+    "dep:openraft",
+    "dep:parking_lot",
+    "dep:rocksdb",
+    "dep:tsoracle-driver-file",
+    "dep:tsoracle-driver-openraft",
+    "dep:tsoracle-openraft-toolkit",
+    "dep:tsoracle-server-testkit",
+    "dep:turmoil",
+]
 
 [dependencies]
 futures         = { workspace = true }
@@ -40,6 +55,12 @@ tsoracle-consensus      = { path = "../tsoracle-consensus", optional = true }
 async-trait             = { workspace = true, optional = true }
 tsoracle-standalone     = { path = "../tsoracle-standalone", default-features = false, features = ["openraft", "test-support"], optional = true }
 tempfile                = { workspace = true, optional = true }
+openraft                = { workspace = true, optional = true }
+parking_lot             = { workspace = true, optional = true }
+rocksdb                 = { workspace = true, optional = true }
+tsoracle-driver-file      = { path = "../tsoracle-driver-file", optional = true }
+tsoracle-driver-openraft  = { path = "../tsoracle-driver-openraft", optional = true }
+tsoracle-openraft-toolkit = { path = "../tsoracle-openraft-toolkit", features = ["test-fakes"], optional = true }
 
 [dev-dependencies]
 h2         = "0.4"
@@ -112,3 +133,7 @@ required-features = ["dst"]
 [[test]]
 name              = "openraft_lease_rpc"
 required-features = ["openraft"]
+
+[[test]]
+name              = "stale_leader"
+required-features = ["stale-leader"]

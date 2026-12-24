@@ -1,6 +1,6 @@
 # Key Subsystems
 
-The operational subsystems in `tsoracle-server` that wire the algorithm crate to the network. This chapter pairs with [The Allocator](the-allocator.md): that one covers *what* the algorithm is, this one covers *how* the server actually runs it. Four subsystems: the leader-watch pipeline, the failover fence, the leader-hint gRPC trailer, and how window extensions fire during steady-state serving.
+The operational subsystems in `tsoracle-server` that wire the algorithm crate to the network. This chapter pairs with [The Allocator](the-allocator.md): that one covers *what* the algorithm is, this one covers *how* the server actually runs it. Five subsystems: the leader-watch pipeline, the failover fence, the leader-hint gRPC trailer, the confirmation of the leadership, and how window extensions fire during steady-state serving.
 
 ## The leader-watch pipeline
 
@@ -10,7 +10,7 @@ The driver reports three variants:
 
 - **`Leader { epoch }`** — this node is the elected leader at `epoch`. The pipeline runs the [failover fence](#the-failover-fence): clear serving, drain in-flight extensions, load the durable high-water, persist the requested advance, seed the allocator, then publish `Serving`. Until the fence completes, `GetTs` returns `NOT_LEADER`.
 - **`Follower { leader_endpoint }`** — this node is not the leader. The pipeline calls `allocator.step_down()` (which forgets any cached window so the next `try_grant` returns `NotLeader`) and publishes `ServingState::NotServing { leader_endpoint }` so the service handler can include the endpoint in the `tsoracle-leader-hint-bin` trailer. Followers reject `GetTs` immediately, with no I/O.
-- **`Unknown`** — election in progress, partition, or driver-internal transient. Treated as a follower with no known leader: the allocator loses its window, `ServingState::NotServing { leader_endpoint: None }` is published. Clients that see this trailer ask the other configured endpoints and then wait for the next leader.
+- **`Unknown`** — election in progress, partition, or driver-internal transient. Treated as a follower with no known leader: the allocator loses its window, `ServingState::NotServing { leader_endpoint: None }` is published. A `GetTs` refusal then has no trailer, and clients wait for the election and retry across the configured endpoints.
 
 The drain step on entering `Leader` is the part most worth understanding. The server holds a single `tokio::sync::RwLock` (`extension_gate`): the steady-state window-extension code path in `service.rs` acquires a *read* lock for the entire `prepare → persist_high_water → commit` sequence, and the leader-watch task acquires a *write* lock immediately after clearing `ServingState`. Acquiring the write lock blocks until every read lock from the prior epoch has been dropped, so the new fence's `load_high_water` cannot race a stale `persist_high_water` still in flight from the previous leader. This is what makes the [monotonicity proof](the-allocator.md#monotonicity-proof) hold under realistic concurrency: any stale persist call either committed before the fence load (and is visible to it) or was dropped by the allocator's epoch check on return.
 
@@ -58,7 +58,7 @@ sequenceDiagram
 
 ## The leader-hint trailer
 
-When a follower receives a `GetTs` or `GetSeq` RPC, it responds with `FAILED_PRECONDITION` (`Status::failed_precondition("not leader")`) carrying a binary metadata trailer keyed `tsoracle-leader-hint-bin`. The trailer's value is a protobuf-encoded `LeaderHint`:
+When a follower receives a `GetTs` or `GetSeq` RPC, it responds with `FAILED_PRECONDITION` (`Status::failed_precondition("not leader")`) carrying a binary metadata trailer keyed `tsoracle-leader-hint-bin` that names the leader. The trailer's value is a protobuf-encoded `LeaderHint`:
 
 ```protobuf
 message LeaderHint {
@@ -78,9 +78,28 @@ The 128-bit leader epoch travels as a nested `EpochWire` (two 64-bit halves, `hi
 
 Encoding and decoding live in `crates/tsoracle-server/src/leader_hint.rs` and `crates/tsoracle-client/src/leader_resolved.rs` respectively. The binary format is preferred over a textual one so the client can decode it without parsing the human-readable status message — important for resilience to status-string changes.
 
-When the trailer names an endpoint, the client moves that endpoint to the front of its retry worklist and immediately tries it. The server also sends the trailer when it knows no leader (`LeaderState::Unknown`, or during the failover fence), and the hint then has no `leader_endpoint`. The client asks the other configured endpoints, and if none leads, it waits with a backoff and asks them again until `overall_deadline`. The full client-side algorithm is in [Leader discovery and retries](client-api-and-usage.md#leader-discovery-and-retries).
+When the trailer is present, the client moves the hinted endpoint to the front of its retry worklist and immediately tries it. When the server does not know the leader (for example in `LeaderState::Unknown`, or on a leader that lost its quorum), it names no endpoint. The client then asks its other endpoints, waits, and tries again until `overall_deadline`.
+
+A server that knows no leader sends no trailer on `GetTs`, `GetCurrentMaxSafe` and `GetSafeFrontier`, because older clients wait only when there is no trailer. `GetSeq`, `GetSeqBatch` and the lease calls send a hint without an endpoint, because the trailer is what separates "not leader" from the other causes of `FAILED_PRECONDITION` there. The full client-side algorithm is in [Leader discovery and retries](client-api-and-usage.md#leader-discovery-and-retries).
 
 The hinted endpoint is wire input from a contacted peer, so it is treated with less trust than operator-supplied configuration. When the client was built with `ClientBuilder::tls_config(...)`, an explicit `http://...` hint is dropped (and logged at `warn` level under the `tracing` feature); the retry surfaces the underlying `FAILED_PRECONDITION` instead. This prevents a malicious or misconfigured peer from downgrading a TLS-configured client onto a plaintext leader. Bare-host hints (`host:port`) are still rewritten under the configured scheme rule and dialed; explicit `https://...` hints are honored. See [Leader-hint trailers (wire input)](client-api-and-usage.md#leader-hint-trailers-wire-input) for the full matrix.
+
+## Leadership confirmation
+
+A leader does not notice at once that a quorum replaced it. The serving state follows the leadership events of the driver, and these can be late: the leader can be cut off from its peers, paused, or in the middle of a transfer. Each answer therefore waits for proof that a quorum still accepted this node as the leader of its epoch after the request came. The argument is in [The order of answers from two leaders](the-allocator.md#the-order-of-answers-from-two-leaders).
+
+The proof comes from [`ConsensusDriver::confirm_leadership`](consensus-integration.md#confirm_leadership). The gate in `crates/tsoracle-server/src/leadership_gate.rs` shares it between requests:
+
+- One confirmation is in flight at a time. The requests that come while it runs wait for the next one, which starts as soon as the first one ends. A request never uses a confirmation that started before it came. The number of confirmations thus follows the round-trip time, not the request rate.
+- The gate owns the task that runs the confirmations. A request that its caller cancels does not stop the confirmation of the others. The task ends when no request waits, and a drop of the server aborts it.
+- Each round belongs to one epoch. A node that lost its leadership and won it again starts new rounds, and the requests of the old epoch are refused.
+- A request waits at most 1.5 s. This is below the 2 s that the client gives one attempt, so a client gets the refusal and goes to another endpoint. It is long enough for a leader that hears nothing from its peers for one second.
+
+A request without a confirmation is refused with the same `FAILED_PRECONDITION` as on a node that does not lead, with the [leader-hint trailer](#the-leader-hint-trailer) when this node knows the new leader. The node does not step down: a lost quorum does not prove that its epoch is over, and it serves again as soon as a quorum answers.
+
+`GetTs` takes its grant, and extends the window if necessary, at the same time as the confirmation runs, and answers when both are complete. When the driver reports a transient failure of the extension, the answer still waits for the confirmation: a leader without a quorum cannot extend its window, and the client must get the refusal that lets it wait for the next leader. A window extension does not replace the confirmation, because the advance of the high-water is not bound to the epoch in each driver. The lease calls confirm first, before they take the extension slot. `GetCurrentMaxSafe` and `GetSafeFrontier` confirm on a leader; a follower still answers `0`. `GetSeq` and `GetSeqBatch` need no confirmation, because each of them commits its advance through the log before it answers.
+
+The rule has no setting. A lease that depends on clocks would answer without a round trip, but a paused process or a clock that runs at another speed breaks it.
 
 ## Steady-state window extension
 
@@ -107,7 +126,7 @@ The contract difference drives the error handling. A window extension is a monot
 
 ## Serving leases
 
-`AcquireLease`, `RenewLease`, and `ReleaseLease` are leader-only and use the same serving gate plus leader-hint trailer as `GetTs`. Lease orchestration lives outside the performance-critical `service.rs` path: service methods delegate to a lease flow that samples the server clock once per RPC and makes every expiry decision against that value.
+`AcquireLease`, `RenewLease`, and `ReleaseLease` are leader-only and use the same serving gate as `GetTs`. A lease refusal by a node that does not lead always has the leader-hint trailer. Lease orchestration lives outside the performance-critical `service.rs` path: service methods delegate to a lease flow that waits for a [leadership confirmation](#leadership-confirmation), samples the server clock once per RPC and makes every expiry decision against that value.
 
 Lease grants and renewals allocate their `ts_upper_bound` through the window-extension discipline: take the extension slot, hold the drain-barrier read gate, prepare a high-water advance, call `ConsensusDriver::persist_high_water`, and commit the returned high-water into the allocator. The extension slot is also the lease-mutation lock, so direct window extensions and lease mutations share one durable high-water authority.
 

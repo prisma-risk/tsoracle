@@ -12,6 +12,17 @@ Do not run `window_ahead` below 100 ms with the file driver. The fsync rate domi
 
 Default is 1 second. On leadership gain, the new leader first computes `serving_floor = max(prior_max + 1, now_ms)` and then persists `requested = serving_floor + failover_advance`. The `+1` is mandatory because `prior_max` is an inclusive high-water: the prior leader could have served `(prior_max, LOGICAL_MAX)`. Larger `failover_advance` values give more headroom against clock skew between old and new leaders; smaller values reduce timestamp "jumps" visible to clients. 1 second is appropriate for most deployments; consider 5–10 seconds if your nodes' clocks may differ by more than a second.
 
+## Leadership confirmation
+
+Each answer of a leader waits until a quorum confirms its leadership, so one timestamp costs at least one round trip between the leader and the nearest follower that completes a quorum. The waiting requests share the round trip. There is no setting to turn it off. See [Leadership confirmation](key-subsystems.md#leadership-confirmation).
+
+What this means for operation:
+
+- **Latency:** put the voters close to each other. The latency of `GetTs` follows the round-trip time between them, not only the round-trip time to the client.
+- **Lost quorum:** a leader without a quorum refuses its requests after at most 1.5 s, with the status of a node that does not lead. It does not step down: it answers again when its peers are back and it still leads.
+- **One lost follower:** a cluster of three nodes still has a quorum, and the answers continue.
+- **Upgrade:** the order between the answers of two leaders holds only after **each node that can lead** runs a version with the confirmation. A node with an older version still answers from its window after it was replaced. Until the rolling upgrade is complete, the guarantee is the one of the older version.
+
 ## Sizing lease TTLs
 
 Lease TTLs are bounded by the server. The default floor is 5 seconds; it keeps sub-failover TTLs from turning every leadership blip into an availability event. The default ceiling is 300 seconds; it bounds how long a dead holder can stall the lease-aware safe frontier.
@@ -32,6 +43,9 @@ As guidance, choose a TTL comfortably above your worst-case tsoracle failover wi
 - `tsoracle.lease.renew.requests.total` — RenewLease RPCs offered (counter)
 - `tsoracle.lease.renew.success.total` — RenewLease RPCs that advanced a live lease (counter)
 - `tsoracle.lease.release.requests.total` — ReleaseLease RPCs offered; releases are idempotent, so there is no separate success counter (counter)
+- `tsoracle.leadership.confirmations.total` — leadership confirmations that the server started. Requests that wait at the same time share one, so this is far below the request count under load (counter)
+- `tsoracle.leadership.confirmation_latency` — duration of a leadership confirmation, also of a failed one. Each answer waits for at least one of these (histogram, seconds)
+- `tsoracle.leadership.confirmation_refusals.total` — requests that a serving node refused because no quorum confirmed its leadership in time; also counted in `tsoracle.not_leader.total`. A short burst during a failover or a transfer is normal. A sustained rate means that the leader has no quorum (counter)
 - `tsoracle.window.extensions.total` — number of persist_high_water calls (counter)
 - `tsoracle.window.extension_latency` — duration of persist_high_water (histogram, seconds)
 - `tsoracle.window.extensions.ignored.not_leader.total` — a persisted window extension was dropped because this node was no longer leader; sustained non-zero rates indicate epoch churn (counter)

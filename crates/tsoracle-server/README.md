@@ -33,7 +33,7 @@ See [`examples/embedded-server`](https://github.com/prisma-risk/tsoracle/tree/ma
 
 ## Follower behavior
 
-Followers respond to RPCs with `FAILED_PRECONDITION` and a `tsoracle-leader-hint-bin` binary trailer. [`tsoracle-client`](https://crates.io/crates/tsoracle-client) consumes the hint to redirect transparently — no extra round trip.
+Followers respond to RPCs with `FAILED_PRECONDITION` and a `tsoracle-leader-hint-bin` binary trailer that names the leader. [`tsoracle-client`](https://crates.io/crates/tsoracle-client) consumes the hint to redirect transparently — no extra round trip. While no leader is known, a `GetTs` refusal has no trailer, and the client waits for the election.
 
 ## Feature flags
 

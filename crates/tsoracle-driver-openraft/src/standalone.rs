@@ -40,6 +40,7 @@ use openraft::async_runtime::watch::WatchReceiver;
 use openraft::error::{ClientWriteError, ForwardReason, LinearizableReadError, RaftError};
 use openraft::type_config::alias::WatchReceiverOf;
 use tsoracle_consensus::ConsensusError;
+use tsoracle_core::Epoch;
 
 use crate::capabilities::{
     CapabilitySource, FormatActivationError, NodeCapabilities, all_members_can_read, gather_with,
@@ -362,6 +363,26 @@ impl OpenraftHighWaterHost for StandaloneHost {
             return Err(classify_read_error(e));
         }
         Ok(self.state_machine.current_value())
+    }
+
+    async fn confirm_leadership(&self, term: u64) -> Result<(), ConsensusError> {
+        // `ReadIndex` sends a new heartbeat round and answers when a quorum acknowledged it. The
+        // caller reads no replicated state, so there is no wait for the state machine here.
+        let linearizer = self
+            .raft
+            .get_read_linearizer(ReadPolicy::ReadIndex)
+            .await
+            .map_err(classify_read_error)?;
+        // The no-op entry belongs to the leadership that authorized the read, which is a later one
+        // if this node lost its leadership and won it again.
+        let authorized_term = linearizer.noop_log_id().leader_id.term;
+        if authorized_term != term {
+            return Err(ConsensusError::Fenced {
+                expected: Epoch(u128::from(term)),
+                current: Epoch(u128::from(authorized_term)),
+            });
+        }
+        Ok(())
     }
 
     async fn submit_advance(&self, at_least: u64) -> Result<u64, ConsensusError> {
