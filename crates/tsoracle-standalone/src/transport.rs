@@ -243,6 +243,9 @@ impl TransportHandle {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "openraft")]
+    const ADMIN_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
     /// `shutdown` fires the cancel trigger, the task observes it and returns,
     /// and the join completes. A second `shutdown` is a no-op.
     #[tokio::test]
@@ -411,6 +414,55 @@ mod tests {
     #[cfg(feature = "openraft")]
     #[tokio::test]
     async fn shutdown_reaps_server_with_silent_client() {
+        use tokio::time::{Instant, pause, timeout};
+
+        let (mut handle, addr, client, fatal) = admin_with_incomplete_handshake(b"").await;
+        pause();
+        let stopping = Instant::now();
+        timeout(ADMIN_SHUTDOWN_GRACE, handle.shutdown())
+            .await
+            .expect("a silent client must not consume the shutdown grace");
+        assert_eq!(stopping.elapsed(), std::time::Duration::ZERO);
+        assert_admin_stopped(addr, client, &fatal).await;
+        handle.shutdown().await;
+    }
+
+    #[cfg(feature = "openraft")]
+    #[tokio::test]
+    async fn admin_shutdown_closes_a_partial_preface_at_the_limit() {
+        use std::time::Duration;
+
+        use tokio::time::{Instant, pause, timeout};
+
+        let (mut handle, addr, client, fatal) = admin_with_incomplete_handshake(b"PRI").await;
+        pause();
+        let stopping = Instant::now();
+        timeout(
+            ADMIN_SHUTDOWN_GRACE + Duration::from_secs(1),
+            handle.shutdown(),
+        )
+        .await
+        .expect("a partial preface must not extend the shutdown grace");
+        // Tokio's timer can round up by one millisecond.
+        let elapsed = stopping.elapsed();
+        assert!(
+            (ADMIN_SHUTDOWN_GRACE..=ADMIN_SHUTDOWN_GRACE + Duration::from_millis(1))
+                .contains(&elapsed),
+            "admin shutdown took {elapsed:?}"
+        );
+        assert_admin_stopped(addr, client, &fatal).await;
+    }
+
+    #[cfg(feature = "openraft")]
+    async fn admin_with_incomplete_handshake(
+        preface: &[u8],
+    ) -> (
+        TransportHandle,
+        std::net::SocketAddr,
+        tokio::net::TcpStream,
+        FatalSignal,
+    ) {
+        use std::io::Write;
         use std::sync::Arc;
         use std::time::Duration;
 
@@ -425,32 +477,38 @@ mod tests {
             leader: None,
         }));
         let fatal = FatalSignal::new();
-        let (mut handle, addr) = serve_admin(admin, listener, None, fatal.clone())
+        let (handle, addr) = serve_admin(admin, listener, None, fatal.clone())
             .await
             .unwrap();
-        let mut client = TcpStream::connect(addr).await.unwrap();
-        // Read a byte of the server's HTTP/2 settings to prove it accepted the socket.
-        // Leave the client preface unsent.
-        tokio::time::timeout(Duration::from_secs(2), client.read_u8())
+        // Put the bytes on the socket before the server task can start its handshake.
+        let mut socket = std::net::TcpStream::connect(addr).unwrap();
+        socket.write_all(preface).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let mut client = TcpStream::from_std(socket).unwrap();
+        // The server's HTTP/2 settings prove it accepted the connection.
+        tokio::time::timeout(Duration::from_secs(30), client.read_u8())
             .await
-            .unwrap()
+            .expect("the server did not start its handshake")
             .unwrap();
+        (handle, addr, client, fatal)
+    }
 
-        tokio::time::pause();
-        let stopping = tokio::time::Instant::now();
-        tokio::time::timeout(Duration::from_secs(6), handle.shutdown())
-            .await
-            .unwrap();
-        assert!(stopping.elapsed() >= Duration::from_secs(5));
-        handle.shutdown().await;
+    #[cfg(feature = "openraft")]
+    async fn assert_admin_stopped(
+        addr: std::net::SocketAddr,
+        client: tokio::net::TcpStream,
+        fatal: &FatalSignal,
+    ) {
+        use std::io::Read;
+
+        // Drain any buffered settings. The nonblocking socket must already be at EOF.
+        client
+            .into_std()
+            .unwrap()
+            .read_to_end(&mut Vec::new())
+            .expect("shutdown returned before closing the client socket");
+        drop(tokio::net::TcpListener::bind(addr).await.unwrap());
         assert_eq!(fatal.check(), None);
-        TcpListener::bind(addr).await.unwrap();
-
-        tokio::time::resume();
-        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut Vec::new()))
-            .await
-            .unwrap()
-            .unwrap();
     }
 
     /// End-to-end through real tonic: an incoming stream that errors kills

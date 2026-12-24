@@ -21,28 +21,30 @@
 //  limitations under the License.
 //
 
-//! Coverage for the leader-watch lifecycle plumbing on the serve path: a
-//! clean `Ok` when the caller's shutdown fires, `WatchStreamClosed` on a
-//! leadership-stream EOF, and `WatchPanic` when the watch task panics.
+//! Coverage for listener binding, in-flight RPCs during shutdown, and the leader-watch lifecycle.
 //!
-//! These drive the server through `serve_with_listener` with a pre-bound
-//! listener (as `boot_server` in `test_support` does). Binding the listener
-//! up front and handing it over avoids the bind/drop/rebind race that an
-//! `addr`-binding `serve*` call would reintroduce (#248).
+//! Tests that need to connect use `serve_with_listener` with a pre-bound listener.
 
 use core::pin::Pin;
-use std::sync::Arc;
+use std::io::ErrorKind;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::Stream;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout};
 use tsoracle_consensus::{ConsensusDriver, ConsensusError, LeaderState};
 use tsoracle_core::Epoch;
+use tsoracle_proto::v1::{GetTsRequest, GetTsResponse, tso_service_client::TsoServiceClient};
 use tsoracle_server::{
-    Server, ServerError, SystemClock,
-    test_fakes::{InMemoryDriver, StallableDriver},
+    Server, ServerError, ServingState, SystemClock,
+    test_fakes::{InMemoryDriver, MockClock, StallableDriver},
 };
+
+const CLIENT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Spin until the leader-watch fence has entered `persist_high_water` (and, with
 /// the driver stalled from call index 0, is now parked there). Polling the
@@ -162,6 +164,210 @@ async fn serve_binds_addr_and_resolves_when_watch_task_terminates() {
     match outcome {
         Err(ServerError::WatchStreamClosed) => {}
         other => panic!("expected WatchStreamClosed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn serve_with_shutdown_reports_the_occupied_address_and_bind_cause() {
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = occupied.local_addr().unwrap();
+    let server = Server::builder()
+        .consensus_driver(Arc::new(InMemoryDriver::new()))
+        .clock(Arc::new(SystemClock))
+        .build()
+        .unwrap();
+
+    match server
+        .serve_with_shutdown(addr, futures::future::pending())
+        .await
+    {
+        Err(ServerError::Bind {
+            addr: failed,
+            source,
+        }) => {
+            assert_eq!(failed, addr);
+            assert_eq!(source.kind(), ErrorKind::AddrInUse);
+        }
+        other => panic!("expected a bind error for {addr}, got {other:?}"),
+    }
+    drop(occupied);
+}
+
+#[tokio::test]
+async fn client_call_released_during_shutdown_gets_its_answer() {
+    let ClientCall {
+        mut serving,
+        stop,
+        release,
+        mut reply,
+    } = client_call_in_progress().await;
+    tokio::time::pause();
+    let stopping = Instant::now();
+    stop.send(()).unwrap();
+    assert!(
+        timeout(CLIENT_SHUTDOWN_GRACE / 2, &mut serving)
+            .await
+            .is_err()
+    );
+    assert!(!reply.is_finished());
+
+    // Keep virtual time at the halfway point while the reply travels over TCP.
+    let (hold_clock, held) = std::sync::mpsc::channel::<()>();
+    let clock_guard = tokio::task::spawn_blocking(move || held.recv_timeout(TEST_TIMEOUT));
+    release.send(()).expect("the request is still in flight");
+    let answer = timeout(CLIENT_SHUTDOWN_GRACE / 2, &mut reply)
+        .await
+        .expect("the released request did not get its reply within the grace")
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer.count, 1);
+    timeout(CLIENT_SHUTDOWN_GRACE / 2, serving)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(stopping.elapsed() < CLIENT_SHUTDOWN_GRACE);
+    drop(hold_clock);
+    assert_eq!(
+        clock_guard.await.unwrap(),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    );
+}
+
+#[tokio::test]
+async fn client_call_still_in_flight_at_the_shutdown_limit_is_cancelled() {
+    let ClientCall {
+        mut serving,
+        stop,
+        release,
+        reply,
+    } = client_call_in_progress().await;
+    tokio::time::pause();
+    let stopping = Instant::now();
+    stop.send(()).unwrap();
+    assert!(
+        timeout(CLIENT_SHUTDOWN_GRACE / 2, &mut serving)
+            .await
+            .is_err()
+    );
+    assert!(!reply.is_finished());
+    assert!(!release.is_closed());
+
+    timeout(CLIENT_SHUTDOWN_GRACE / 2 + Duration::from_secs(1), serving)
+        .await
+        .expect("the blocked request must not extend the shutdown grace")
+        .unwrap()
+        .unwrap();
+    // Tokio's timer can round up by one millisecond.
+    let elapsed = stopping.elapsed();
+    assert!(
+        (CLIENT_SHUTDOWN_GRACE..=CLIENT_SHUTDOWN_GRACE + Duration::from_millis(1))
+            .contains(&elapsed),
+        "public server shutdown took {elapsed:?}"
+    );
+    assert!(
+        release.is_closed(),
+        "shutdown returned before dropping the request"
+    );
+    tokio::time::resume();
+    timeout(TEST_TIMEOUT, reply)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+}
+
+struct ClientCall {
+    serving: JoinHandle<Result<(), ServerError>>,
+    stop: oneshot::Sender<()>,
+    release: oneshot::Sender<()>,
+    reply: JoinHandle<Result<GetTsResponse, tonic::Status>>,
+}
+
+async fn client_call_in_progress() -> ClientCall {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let driver = Arc::new(GatedPersist::default());
+    driver.inner.become_leader(Epoch(1));
+    let clock = Arc::new(MockClock::new(1_000));
+    let server = Server::builder()
+        .consensus_driver(driver.clone())
+        .clock(clock.clone())
+        .window_ahead(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    let mut state = server.subscribe();
+    let (stop, shutdown) = oneshot::channel();
+    let serving = tokio::spawn(server.serve_with_listener(listener, async {
+        shutdown.await.unwrap();
+    }));
+    let mut client = timeout(TEST_TIMEOUT, async {
+        state
+            .wait_for(|state| matches!(state, ServingState::Serving))
+            .await
+            .unwrap();
+        TsoServiceClient::connect(format!("http://{addr}"))
+            .await
+            .unwrap()
+    })
+    .await
+    .expect("the server did not become ready");
+
+    let (started, entered) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    *driver.gate.lock().unwrap() = Some(PersistGate { started, released });
+    // Move past the initial window so GetTs has to persist an extension.
+    clock.advance(2_000);
+    let reply = tokio::spawn(async move {
+        client
+            .get_ts(GetTsRequest { count: 1 })
+            .await
+            .map(tonic::Response::into_inner)
+    });
+    timeout(TEST_TIMEOUT, entered)
+        .await
+        .expect("the request did not reach persist_high_water")
+        .unwrap();
+    ClientCall {
+        serving,
+        stop,
+        release,
+        reply,
+    }
+}
+
+struct PersistGate {
+    started: oneshot::Sender<()>,
+    released: oneshot::Receiver<()>,
+}
+
+#[derive(Default)]
+struct GatedPersist {
+    inner: InMemoryDriver,
+    gate: Mutex<Option<PersistGate>>,
+}
+
+#[async_trait::async_trait]
+impl ConsensusDriver for GatedPersist {
+    fn leadership_events(&self) -> Pin<Box<dyn Stream<Item = LeaderState> + Send>> {
+        self.inner.leadership_events()
+    }
+
+    async fn load_high_water(&self) -> Result<u64, ConsensusError> {
+        self.inner.load_high_water().await
+    }
+
+    async fn confirm_leadership(&self, _epoch: Epoch) -> Result<(), ConsensusError> {
+        Ok(())
+    }
+
+    async fn persist_high_water(&self, at_least: u64, epoch: Epoch) -> Result<u64, ConsensusError> {
+        let gate = self.gate.lock().unwrap().take();
+        if let Some(PersistGate { started, released }) = gate {
+            started.send(()).unwrap();
+            released.await.unwrap();
+        }
+        self.inner.persist_high_water(at_least, epoch).await
     }
 }
 
