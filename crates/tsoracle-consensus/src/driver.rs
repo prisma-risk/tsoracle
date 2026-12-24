@@ -138,6 +138,16 @@ pub trait ConsensusDriver: Send + Sync + 'static {
     /// first use. Commits `seq[key] += count` and returns the pre-advance value
     /// as the block start. `expected_epoch` fences a stale proposer. Default:
     /// unsupported.
+    ///
+    /// **Contract — a leadership refusal means "nothing appended":** a driver
+    /// MUST return [`ConsensusError::NotLeader`] or [`ConsensusError::Fenced`]
+    /// only if it refused the advance before the append, so that the advance
+    /// cannot commit later. The server answers both with a leader redirect, and
+    /// the client then sends the advance again. If the first one could still
+    /// commit, that retry would spend a second block. When an appended advance
+    /// has an unknown outcome (for example, a new leader discarded the entry),
+    /// return [`ConsensusError::PermanentDriver`]: the client then reports the
+    /// uncertainty to its caller and does not retry.
     async fn advance_dense(
         &self,
         key: &tsoracle_core::SeqKey,
@@ -152,7 +162,9 @@ pub trait ConsensusDriver: Send + Sync + 'static {
     /// returns the per-key pre-advance block starts in request order. All-or-
     /// nothing — a cardinality or overflow rejection advances no key. Lazily
     /// creates absent keys at 0. `expected_epoch` fences a stale proposer.
-    /// Default: unsupported.
+    /// The contract of [`advance_dense`](Self::advance_dense) for
+    /// [`ConsensusError::NotLeader`] and [`ConsensusError::Fenced`] applies to
+    /// the complete batch. Default: unsupported.
     async fn advance_dense_batch(
         &self,
         entries: &[(tsoracle_core::SeqKey, u32)],
