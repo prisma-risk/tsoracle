@@ -920,6 +920,9 @@ where
 }
 
 #[cfg(test)]
+mod dial_tests;
+
+#[cfg(test)]
 mod tls_tests {
     use super::*;
     use crate::config::PeerTlsConfig;
@@ -928,7 +931,7 @@ mod tls_tests {
     use tonic::transport::{Certificate, ClientTlsConfig, Identity};
 
     // --- cert helpers (rcgen 0.13) ---
-    struct Certs {
+    pub(super) struct Certs {
         ca_pem: String,
         node_cert: String,
         node_key: String,
@@ -936,7 +939,7 @@ mod tls_tests {
         other_leaf_key: String,
     }
 
-    fn mint() -> Certs {
+    pub(super) fn mint() -> Certs {
         use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
         let mk_ca = |name: &str| {
             let key = KeyPair::generate().unwrap();
@@ -965,7 +968,10 @@ mod tls_tests {
         }
     }
 
-    fn node_material(c: &Certs, dir: &std::path::Path) -> crate::peer_tls::PeerTlsMaterial {
+    pub(super) fn node_material(
+        c: &Certs,
+        dir: &std::path::Path,
+    ) -> crate::peer_tls::PeerTlsMaterial {
         let cert = dir.join("n.crt");
         let key = dir.join("n.key");
         let ca = dir.join("ca.crt");

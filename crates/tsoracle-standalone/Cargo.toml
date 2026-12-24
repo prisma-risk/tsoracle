@@ -76,7 +76,7 @@ tonic-prost-build = { workspace = true }
 rcgen    = { workspace = true }
 serde    = { workspace = true }
 tempfile = { workspace = true }
-tokio    = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio    = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "test-util", "time"] }
 
 # Without `required-features`, `cargo test -p tsoracle-standalone` (developer
 # default, no `--features test-support`) silently compiles these test files to
