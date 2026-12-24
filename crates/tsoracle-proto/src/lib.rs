@@ -46,9 +46,11 @@ pub mod v1 {
     /// The client's retry loop treats the three cases differently: `Absent` is
     /// the normal "this peer doesn't know who the leader is" signal and stays
     /// silent; `Malformed` is a wire-protocol bug worth a warning + counter;
-    /// `Decoded` is the followable redirect. The server's decode path collapses
-    /// this to `Option<LeaderHint>` via a thin adapter, but the richer shape is
-    /// kept here so that distinction is not lost for callers that need it.
+    /// `Decoded` is the followable redirect when the hint names a
+    /// `leader_endpoint`, and says the same as `Absent` when it does not. The
+    /// server's decode path collapses this to `Option<LeaderHint>` via a thin
+    /// adapter, but the richer shape is kept here so that distinction is not lost
+    /// for callers that need it.
     pub enum LeaderHintLookup {
         Absent,
         Decoded(LeaderHint),

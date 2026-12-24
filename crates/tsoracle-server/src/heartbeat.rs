@@ -30,7 +30,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::reporter::Reporter;
-use crate::server::ServingState;
 use crate::serving_core::ServingCore;
 
 /// Subset of Reporter counters/timestamps the heartbeat line carries. Adding a
@@ -87,14 +86,13 @@ pub(crate) async fn run_heartbeat(
             _ = &mut cancel => break,
             _ = tokio::time::sleep(interval) => {
                 let curr  = HeartbeatSnapshot::sample(&reporter);
-                let state = core.serving_state();
-                let epoch = core.current_epoch();
+                let epoch = core.serving_epoch();
                 let last_age = curr.last_transition_unix_ms.map(age_secs_from);
 
                 tracing::info!(
                     target: "tsoracle::heartbeat",
                     uptime_secs              = started.elapsed().as_secs(),
-                    serving                  = matches!(state, ServingState::Serving),
+                    serving                  = epoch.is_some(),
                     epoch                    = ?epoch.map(|e| e.0),
                     requests                 = curr.requests.wrapping_sub(prev.requests),
                     requests_total           = curr.requests,

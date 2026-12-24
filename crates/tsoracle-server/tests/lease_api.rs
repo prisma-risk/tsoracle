@@ -459,6 +459,12 @@ impl ConsensusDriver for FailingLeaseDriver {
         self.inner.load_high_water().await
     }
 
+    // The default goes through the persist call, whose failure these tests assert by its own
+    // status.
+    async fn confirm_leadership(&self, _epoch: Epoch) -> Result<(), ConsensusError> {
+        Ok(())
+    }
+
     async fn persist_high_water(&self, at_least: u64, epoch: Epoch) -> Result<u64, ConsensusError> {
         if self.fail_high_water.load(Ordering::SeqCst) {
             return Err(ConsensusError::TransientDriver(Box::new(

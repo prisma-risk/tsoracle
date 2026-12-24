@@ -29,6 +29,11 @@
 //! it serializes lease mutations with each other and with window extension.
 //! Lease records are persisted before successful RPC responses so a failover
 //! can seed the lease table from durable state.
+//!
+//! Each flow confirms the leadership first and then works in that epoch only. Every outcome after
+//! the validation of the request is an answer, also "unknown lease" and "superseded": a leader that
+//! is replaced must not give one from its old table. The confirmation comes before the extension
+//! slot, so a lost quorum does not block the window extensions.
 
 use std::sync::Arc;
 
@@ -43,10 +48,9 @@ use tsoracle_proto::v1::{
     ReleaseLeaseResponse, RenewLeaseRequest, RenewLeaseResponse,
 };
 
-use crate::leader_hint::not_leader_status;
 use crate::persist_disposition::{PersistDisposition, classify};
 use crate::server::Server;
-use crate::service::{core_status, leader_hint_from};
+use crate::service::{await_confirmation, core_status, not_leader};
 use crate::serving_core::ExtensionSlot;
 
 pub(crate) async fn acquire_lease(
@@ -54,7 +58,7 @@ pub(crate) async fn acquire_lease(
     req: AcquireLeaseRequest,
 ) -> Result<AcquireLeaseResponse, Status> {
     server.reporter.lease_acquire_requests.increment(1);
-    ensure_serving(server)?;
+    let epoch = serving_epoch(server)?;
     validate_lease_request(
         &req.holder,
         req.ttl_ms,
@@ -62,16 +66,16 @@ pub(crate) async fn acquire_lease(
         server.lease_ttl_ceiling.as_millis() as u64,
     )
     .map_err(lease_status)?;
+    confirm_leadership(server, epoch).await?;
 
     let now_ms = server.clock.now_ms();
     let slot = server.core.extension_slot().await;
-    let supersedes = match server
+    let decision = server
         .core
-        .lease_prepare_acquire(&req.holder, req.holder_epoch, now_ms)
-        .map_err(lease_status)?
-    {
+        .lease_prepare_acquire(&req.holder, req.holder_epoch, epoch, now_ms)
+        .map_err(|error| table_status(server, error))?;
+    let supersedes = match decision.map_err(lease_status)? {
         AcquireDecision::Idempotent(live) => {
-            let epoch = current_epoch_or_not_leader(server)?;
             server.reporter.lease_acquire_success.increment(1);
             return Ok(AcquireLeaseResponse {
                 lease_id: live.lease_id,
@@ -84,7 +88,7 @@ pub(crate) async fn acquire_lease(
     };
 
     let _gate = slot.drain_barrier().await;
-    let (actual, epoch) = persist_extension_bound(server, &slot, now_ms, req.ttl_ms).await?;
+    let actual = persist_extension_bound(server, &slot, now_ms, req.ttl_ms, epoch).await?;
     let record = LeaseRecord {
         lease_id: actual,
         holder: req.holder,
@@ -122,17 +126,19 @@ pub(crate) async fn renew_lease(
     req: RenewLeaseRequest,
 ) -> Result<RenewLeaseResponse, Status> {
     server.reporter.lease_renew_requests.increment(1);
-    ensure_serving(server)?;
+    let epoch = serving_epoch(server)?;
+    confirm_leadership(server, epoch).await?;
 
     let now_ms = server.clock.now_ms();
     let slot = server.core.extension_slot().await;
     let mut record = server
         .core
-        .lease_prepare_renew(req.lease_id, now_ms)
+        .lease_prepare_renew(req.lease_id, epoch, now_ms)
+        .map_err(|error| table_status(server, error))?
         .map_err(lease_status)?;
 
     let _gate = slot.drain_barrier().await;
-    let (actual, epoch) = persist_renewal_bound(server, &slot, now_ms, record.ttl_ms).await?;
+    let actual = persist_renewal_bound(server, &slot, now_ms, record.ttl_ms, epoch).await?;
     record.ts_upper_bound = actual;
     record.expires_at_ms = now_ms.saturating_add(record.ttl_ms);
     persist_lease_mutation(
@@ -159,14 +165,18 @@ pub(crate) async fn release_lease(
     req: ReleaseLeaseRequest,
 ) -> Result<ReleaseLeaseResponse, Status> {
     server.reporter.lease_release_requests.increment(1);
-    ensure_serving(server)?;
+    let epoch = serving_epoch(server)?;
+    confirm_leadership(server, epoch).await?;
 
     let now_ms = server.clock.now_ms();
     let slot = server.core.extension_slot().await;
-    if server.core.lease_prepare_release(req.lease_id).is_none() {
+    let live = server
+        .core
+        .lease_prepare_release(req.lease_id, epoch)
+        .map_err(|error| table_status(server, error))?;
+    if live.is_none() {
         return Ok(ReleaseLeaseResponse {});
     }
-    let epoch = current_epoch_or_not_leader(server)?;
 
     let _gate = slot.drain_barrier().await;
     persist_lease_mutation(
@@ -189,23 +199,27 @@ struct LeaseMutation {
     remove: Option<u64>,
 }
 
-fn not_leader(server: &Arc<Server>) -> Status {
-    not_leader_status(&server.reporter, leader_hint_from(server))
-}
-
-fn ensure_serving(server: &Arc<Server>) -> Result<(), Status> {
-    if server.core.is_serving() {
-        Ok(())
-    } else {
-        Err(not_leader(server))
-    }
-}
-
-fn current_epoch_or_not_leader(server: &Arc<Server>) -> Result<Epoch, Status> {
+fn serving_epoch(server: &Arc<Server>) -> Result<Epoch, Status> {
     server
         .core
-        .current_epoch()
+        .serving_epoch()
         .ok_or_else(|| not_leader(server))
+}
+
+/// Wait for a leadership confirmation of `epoch` that starts after this call.
+async fn confirm_leadership(server: &Arc<Server>, epoch: Epoch) -> Result<(), Status> {
+    let ticket = server.leadership.enroll(epoch);
+    await_confirmation(server, ticket, not_leader).await
+}
+
+/// The status of a lease table that the epoch of the request does not own any more. The refusal
+/// has the leader hint trailer, because a lease call reads `FAILED_PRECONDITION` without it as
+/// "this lease is gone".
+fn table_status(server: &Server, error: CoreError) -> Status {
+    match error {
+        CoreError::NotLeader => not_leader(server),
+        other => core_status(other),
+    }
 }
 
 fn lease_status(error: LeaseError) -> Status {
@@ -232,9 +246,12 @@ async fn persist_extension_bound(
     slot: &ExtensionSlot<'_>,
     now_ms: u64,
     ttl_ms: u64,
-) -> Result<(u64, Epoch), Status> {
-    let (requested, epoch) = match slot.prepare_extension(now_ms, ttl_ms) {
-        Ok(prepared) => prepared,
+    epoch: Epoch,
+) -> Result<u64, Status> {
+    let requested = match slot.prepare_extension(now_ms, ttl_ms) {
+        Ok((requested, prepared_epoch)) if prepared_epoch == epoch => requested,
+        // The node won a later epoch after the confirmation, which does not cover it.
+        Ok(_) => return Err(not_leader(server)),
         Err(CoreError::NotLeader) => return Err(not_leader(server)),
         Err(other) => return Err(core_status(other)),
     };
@@ -246,7 +263,7 @@ async fn persist_extension_bound(
     {
         return Err(not_leader(server));
     }
-    Ok((actual, epoch))
+    Ok(actual)
 }
 
 async fn persist_renewal_bound(
@@ -254,14 +271,18 @@ async fn persist_renewal_bound(
     slot: &ExtensionSlot<'_>,
     now_ms: u64,
     ttl_ms: u64,
-) -> Result<(u64, Epoch), Status> {
-    let (committed, requested, epoch) = match slot.prepare_lease_renewal(now_ms, ttl_ms) {
-        Ok(prepared) => prepared,
+    epoch: Epoch,
+) -> Result<u64, Status> {
+    let (committed, requested) = match slot.prepare_lease_renewal(now_ms, ttl_ms) {
+        Ok((committed, requested, prepared_epoch)) if prepared_epoch == epoch => {
+            (committed, requested)
+        }
+        Ok(_) => return Err(not_leader(server)),
         Err(CoreError::NotLeader) => return Err(not_leader(server)),
         Err(other) => return Err(core_status(other)),
     };
     if requested == committed {
-        return Ok((committed, epoch));
+        return Ok(committed);
     }
     let actual = persist_bound(server, requested, epoch).await?;
     if let CommitOutcome::Ignored(_) = server
@@ -271,7 +292,7 @@ async fn persist_renewal_bound(
     {
         return Err(not_leader(server));
     }
-    Ok((actual, epoch))
+    Ok(actual)
 }
 
 async fn persist_lease_mutation(
@@ -282,17 +303,16 @@ async fn persist_lease_mutation(
 ) -> Result<(), Status> {
     tsoracle_yieldpoint::yieldpoint!("server::lease_flow::before_projection");
     // The projection is epoch-guarded like the commit below. A set projected after a step-down cleared the table would durably drop every other live lease, and a refused commit cannot take that persist back.
-    let set = match server.core.lease_projected_live_set(
-        mutation.upsert.as_ref(),
-        mutation.supersede,
-        mutation.remove,
-        epoch,
-        now_ms,
-    ) {
-        Ok(set) => set,
-        Err(CoreError::NotLeader) => return Err(not_leader(server)),
-        Err(other) => return Err(core_status(other)),
-    };
+    let set = server
+        .core
+        .lease_projected_live_set(
+            mutation.upsert.as_ref(),
+            mutation.supersede,
+            mutation.remove,
+            epoch,
+            now_ms,
+        )
+        .map_err(|error| table_status(server, error))?;
     persist_lease_set(server, &set, epoch).await?;
     server
         .core
@@ -303,7 +323,7 @@ async fn persist_lease_mutation(
             epoch,
             now_ms,
         )
-        .map_err(core_status)
+        .map_err(|error| table_status(server, error))
 }
 
 async fn persist_lease_set(

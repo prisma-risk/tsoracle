@@ -275,14 +275,16 @@ pub(crate) async fn run_leader_watch(
                         // Seed the allocator with both bounds: the floor pins
                         // the lower bound; committed_ceiling = actual is the
                         // post-persist upper bound the allocator can serve
-                        // through without an extra extension round-trip.
-                        server
-                            .core
-                            .seed_on_leadership_gained(serving_floor, actual, epoch)?;
-                        server.core.seed_leases(lease_records, now);
-
-                        // Publish serving, then release the drain guard.
-                        server.core.publish_serving();
+                        // through without an extra extension round-trip. The
+                        // node serves when this returns; only then release the
+                        // drain guard.
+                        server.core.begin_serving(
+                            serving_floor,
+                            actual,
+                            epoch,
+                            lease_records,
+                            now,
+                        )?;
                         drop(drain_guard);
 
                         tsoracle_failpoint::failpoint!("server::fence::after_serving_published");
@@ -315,7 +317,7 @@ pub(crate) async fn run_leader_watch(
                                 // can only keep failing at this epoch. `fenced_by` is
                                 // unused here for that reason.
                                 PersistDisposition::SteppedDown { .. } => {
-                                    server.core.publish_not_serving(None, None);
+                                    server.core.step_down(None, None);
                                     break;
                                 }
                                 // Recoverable driver hiccup. Retry, but race the
@@ -381,7 +383,7 @@ pub(crate) async fn run_leader_watch(
                             }
                         }
                         // A non-consensus fault (e.g. a Core allocator invariant
-                        // from seed_on_leadership_gained): never recoverable here,
+                        // from begin_serving): never recoverable here,
                         // so fail fast and let into_router poison serving state.
                         Err(e) => return Err(e),
                     }

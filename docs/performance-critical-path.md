@@ -48,6 +48,7 @@ Files in this list are compliant with the rules above — the guard is green aga
 **Per-request RPC path**
 
 - [`crates/tsoracle-server/src/service.rs`](../crates/tsoracle-server/src/service.rs) — `TsoServiceImpl::get_ts`, the per-request RPC handler. Every gRPC `GetTs` enters here and dispatches into the allocator and (when a window extension is needed) the consensus driver.
+- [`crates/tsoracle-server/src/leadership_gate.rs`](../crates/tsoracle-server/src/leadership_gate.rs) — `LeadershipGate`, where each answer waits for a leadership confirmation. Every served `GetTs` joins one round here.
 - [`crates/tsoracle-core/src/allocator.rs`](../crates/tsoracle-core/src/allocator.rs) — the window allocator state machine. Every `try_grant` and `would_grant` call goes through here.
 - [`crates/tsoracle-core/src/clock.rs`](../crates/tsoracle-core/src/clock.rs) — the `Clock` trait and `SystemClock`. `now_ms` is read on every grant attempt and on every window-extension prepare.
 - [`crates/tsoracle-core/src/timestamp.rs`](../crates/tsoracle-core/src/timestamp.rs) — the packed `Timestamp(u64)` type. `Timestamp::pack` constructs the returned value for every issued grant.

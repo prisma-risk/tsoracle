@@ -31,8 +31,8 @@ use tsoracle_proto::v1::LeaderHintLookup;
 use tsoracle_proto::v1::{LEADER_HINT_TRAILER_KEY, LeaderHint};
 
 pub fn not_leader_status(reporter: &crate::reporter::Reporter, hint: LeaderHint) -> Status {
-    // Single chokepoint: every NOT_LEADER rejection in the service layer
-    // routes through this constructor, so the counter increments exactly
+    // Every NOT_LEADER rejection in the service layer routes through this
+    // constructor or `redirect_status`, so the counter increments exactly
     // once per rejection regardless of which call site detected it.
     reporter.not_leader.increment(1);
     with_leader_hint(
@@ -40,6 +40,20 @@ pub fn not_leader_status(reporter: &crate::reporter::Reporter, hint: LeaderHint)
         hint,
         LEADER_HINT_TRAILER_KEY,
     )
+}
+
+/// [`not_leader_status`] for a call whose `FAILED_PRECONDITION` always means "not leader". The
+/// trailer is present only when `hint` names the leader.
+///
+/// A client waits for an election when it gets no trailer. Older clients read a trailer without an
+/// endpoint as an unusable hint and give up after one try at each endpoint. The epoch alone has no
+/// reader: it says that a term began, not who leads it.
+pub fn redirect_status(reporter: &crate::reporter::Reporter, hint: LeaderHint) -> Status {
+    if hint.leader_endpoint.is_some() {
+        return not_leader_status(reporter, hint);
+    }
+    reporter.not_leader.increment(1);
+    Status::failed_precondition("not leader")
 }
 
 /// Inserts a [`LeaderHint`] trailer keyed by `key_str` and returns `status`.
@@ -99,6 +113,35 @@ mod tests {
         let decoded = decode_leader_hint(&status).expect("present");
         assert_eq!(decoded.leader_endpoint, hint.leader_endpoint);
         assert_eq!(decoded.leader_epoch, hint.leader_epoch);
+    }
+
+    #[test]
+    fn redirect_has_a_trailer_only_when_it_names_the_leader() {
+        let reporter = crate::reporter::Reporter::for_tests();
+        let epoch = Some(EpochWire { hi: 0, lo: 42 });
+        let named = redirect_status(
+            &reporter,
+            LeaderHint {
+                leader_endpoint: Some("10.0.0.7:50551".into()),
+                leader_epoch: epoch,
+            },
+        );
+        let hint = decode_leader_hint(&named).expect("the leader is known");
+        assert_eq!(hint.leader_endpoint.as_deref(), Some("10.0.0.7:50551"));
+        assert_eq!(hint.leader_epoch, epoch);
+
+        for leader_epoch in [None, epoch] {
+            let unnamed = redirect_status(
+                &reporter,
+                LeaderHint {
+                    leader_endpoint: None,
+                    leader_epoch,
+                },
+            );
+            assert_eq!(unnamed.code(), tonic::Code::FailedPrecondition);
+            assert!(unnamed.metadata().is_empty(), "{unnamed:?}");
+        }
+        assert_eq!(reporter.not_leader.snapshot(), 3);
     }
 
     #[test]

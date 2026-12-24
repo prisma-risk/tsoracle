@@ -1,6 +1,6 @@
 # Implementing ConsensusDriver
 
-The `ConsensusDriver` trait in `tsoracle-consensus` is the single injection point for HA and durable persistence. Three methods, about fifty lines of trait surface. Here is what each one must do.
+The `ConsensusDriver` trait in `tsoracle-consensus` is the single injection point for HA and durable persistence. Three required methods and one confirmation method with a default. Here is what each one must do.
 
 ## leadership_events
 
@@ -25,6 +25,24 @@ Return the durably-persisted high-water. The read MUST be linearized — the ret
 - **raft-rs:** propose a `TsoExtend` log entry. On commit, apply does `max(stored, at_least)`. Stale leaders fail at the propose layer.
 - **etcd:** transactional update: read current value, compare-and-swap with `max(current, at_least)`. The lease + revision number gives you epoch fencing.
 - **Single-node:** read current value under a mutex, take max, write the record atomically (write-then-rename + dir fsync), return.
+
+## confirm_leadership
+
+Prove that this node still led `epoch` at some moment after the call started. The server calls it before it lets a timestamp, a lease answer or a safe bound out, and shares one call between all requests that wait. The rule that depends on it: if one request ends before another one starts, the second one gets the higher timestamp, also when two different nodes answer.
+
+Two properties are critical:
+
+- **Quorum evidence from after the start of the call.** An earlier acknowledgement or a clock-based leader lease is not enough.
+- **Bound to the epoch.** A node that lost its leadership and won it again must fail the call for the old epoch, with `Fenced` or `NotLeader`.
+
+An error refuses the waiting requests. It does not make the server step down. The server drops the call after about 1.5 s.
+
+The method has a default, so an existing driver compiles without a change: it loads the high-water and then advances to the loaded value under `epoch`, which changes no durable value. The default is as strong as the epoch fence of `persist_high_water`. **A replicated driver that ignores `epoch` in `persist_high_water` must override this method**, because the default cannot see that the node lost the leadership and won it again. The default also costs two consensus round trips, so override it when your consensus library has a cheaper quorum check.
+
+- **openraft:** call `Raft::get_read_linearizer(ReadPolicy::ReadIndex)` and compare the term of its `noop_log_id()` with the epoch. There is no need to wait for the state machine. `LeaseRead` is not enough.
+- **raft-rs:** issue a `ReadIndex` request, and check when it completes that the node still leads the same term.
+- **etcd:** do a linearizable transaction that compares the revision of your leader key.
+- **Single-node:** return `Ok(())`.
 
 ## Leases (optional)
 
@@ -73,6 +91,19 @@ impl ConsensusDriver for OpenraftDriver {
             }
             Err(e) => Err(ConsensusError::TransientDriver(Box::new(e))),
         }
+    }
+    async fn confirm_leadership(&self, epoch: Epoch) -> Result<(), ConsensusError> {
+        // `persist_high_water` above ignores the epoch, so the default is not enough here.
+        let linearizer = self
+            .raft
+            .get_read_linearizer(ReadPolicy::ReadIndex)
+            .await
+            .map_err(|e| ConsensusError::TransientDriver(Box::new(e)))?;
+        let current = Epoch(u128::from(linearizer.noop_log_id().leader_id.term));
+        if current != epoch {
+            return Err(ConsensusError::Fenced { expected: epoch, current });
+        }
+        Ok(())
     }
 }
 ```

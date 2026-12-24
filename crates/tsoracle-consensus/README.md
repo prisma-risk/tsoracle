@@ -6,7 +6,7 @@ Implement this trait against your preferred mechanism (openraft, raft-rs, etcd, 
 
 ## What's in the box
 
-- `ConsensusDriver` — the three-method trait the server calls into: `leadership_events`, `load_high_water`, `persist_high_water`. About fifty lines of trait surface.
+- `ConsensusDriver` — the trait the server calls into: `leadership_events`, `load_high_water` and `persist_high_water` are required. `confirm_leadership` has a default; a replicated driver should override it.
 - `LeaderState` — the role-class enum the driver's `leadership_events` stream carries: `Leader { epoch }`, `Follower { leader_endpoint, leader_epoch }`, `Unknown`.
 - `ConsensusError` — the error type all three trait methods return.
 - `AdvancePayload` + `reject_out_of_range_advance` — the shared "advance the high-water to at least N" command payload and the range guard every driver MUST call before persisting it. See [Required pre-persist guard](#required-pre-persist-guard).
