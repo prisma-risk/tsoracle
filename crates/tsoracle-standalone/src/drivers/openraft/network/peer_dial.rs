@@ -299,3 +299,14 @@ impl PeerNetwork {
         }
     }
 }
+
+#[cfg(test)]
+impl PeerDials {
+    pub(super) fn lookup_state(&self) -> &Arc<PeerLookups> {
+        &self.lookups
+    }
+
+    pub(super) fn dial_count(&self) -> usize {
+        self.started.len()
+    }
+}

@@ -285,7 +285,8 @@ impl RaftPeerService for Peer {
         &self,
         _: tonic::Request<RaftMessage>,
     ) -> Result<tonic::Response<RaftMessage>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not used"))
+        let reply = VoteResponse::<TypeConfig>::new(leader_vote(), None, true);
+        self.answer(postcard::to_stdvec(&reply).unwrap()).await
     }
 
     async fn transfer_leader(
@@ -517,6 +518,13 @@ async fn heartbeat(network: &mut PeerNetwork, ttl: Duration) -> Result<(), RPCEr
     };
     let reply = RaftNetworkV2::append_entries(network, request, RPCOption::new(ttl)).await?;
     assert!(reply.is_ok(), "the peer accepts each append: {reply:?}");
+    Ok(())
+}
+
+async fn vote(network: &mut PeerNetwork, ttl: Duration) -> Result<(), RPCError<TypeConfig>> {
+    let request = VoteRequest::new(openraft::Vote::new(4, 1), None);
+    let reply = RaftNetworkV2::vote(network, request, RPCOption::new(ttl)).await?;
+    assert!(reply.vote_granted);
     Ok(())
 }
 
@@ -836,9 +844,73 @@ async fn a_call_that_used_its_time_for_the_dial_keeps_the_connection() {
     assert_unreachable(result);
     assert_limit(took, HEARTBEAT);
 
+    let (before, _) = net.connected().await.expect("the first call connected");
+    tokio::time::advance(Duration::from_secs(31)).await;
+    let (after, _) = net
+        .connected()
+        .await
+        .expect("the connection outlives its dial");
+    assert!(after.dial.ptr_eq(&before.dial));
     peer.answers.send_replace(true);
     without_time(heartbeat(&mut net, HEARTBEAT)).await.unwrap();
     assert_eq!(relay.greeted(), 1, "the second call uses the connection");
+}
+
+/// A caller can finish polling a dial after it was evicted. Its success cannot change the pool.
+#[tokio::test(start_paused = true)]
+async fn an_evicted_dial_that_connects_keeps_the_new_dials_and_connection() {
+    for connected in [false, true] {
+        let net = lone_network(None, "127.0.0.1:1".parse().unwrap()).await;
+        let key = net.pool_key();
+        let client = PeerClient::new(
+            tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy(),
+        );
+        let (finish, pending) = tokio::sync::oneshot::channel::<PeerClient>();
+        let old = async { Ok(pending.await.unwrap()) }.boxed().shared();
+        let mut peer = PeerDials::new(net.target);
+        peer.add(old.clone());
+        net.pool.lock().await.insert(key.clone(), peer);
+
+        let mut call = pin!(net.client());
+        assert!(futures::poll!(&mut call).is_pending());
+        PooledDial {
+            pool: net.pool.clone(),
+            key: key.clone(),
+            dial: old.clone(),
+        }
+        .evict()
+        .await;
+        assert!(net.pool.lock().await.is_empty());
+
+        let mut peer = PeerDials::new(net.target);
+        let newer: Vec<PeerDial> = if connected {
+            let dial = futures::future::ready(Ok(client.clone())).boxed().shared();
+            dial.clone().await.unwrap();
+            vec![dial]
+        } else {
+            (0..2)
+                .map(|_| futures::future::pending().boxed().shared())
+                .collect()
+        };
+        for dial in &newer {
+            peer.add(dial.clone());
+        }
+        net.pool.lock().await.insert(key.clone(), peer);
+
+        finish.send(client).unwrap();
+        let (entry, _) = call.await.unwrap();
+        assert!(entry.dial.ptr_eq(&old));
+        {
+            let pool = net.pool.lock().await;
+            let peer = &pool[&key];
+            assert_eq!(peer.dial_count(), newer.len());
+            assert!(newer.iter().all(|dial| peer.holds(dial)));
+        }
+        if connected {
+            let (entry, _) = net.connected().await.expect("the new connection stays");
+            assert!(entry.dial.ptr_eq(&newer[0]));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1574,6 +1646,41 @@ impl Drop for NameServer {
 const VOTE: Duration = Duration::from_secs(1);
 const ELECTION: Duration = Duration::from_millis(1500);
 
+async fn lookup_state(net: &PeerNetwork) -> Arc<PeerLookups> {
+    net.pool.lock().await[&net.pool_key()]
+        .lookup_state()
+        .clone()
+}
+
+/// A resolver error and a panic on the blocking thread must each release the lookup place.
+#[tokio::test]
+async fn forty_failed_or_panicking_lookups_leave_room_to_connect() {
+    let (peer, addr) = Peer::serve(None).await;
+    let _clock = stop_clock();
+    for panic in [false, true] {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let mut factory = factory(None);
+        factory.lookup = {
+            let asked = asked.clone();
+            Arc::new(move |_| {
+                if asked.fetch_add(1, Ordering::SeqCst) < 40 {
+                    assert!(!panic, "injected lookup panic");
+                    return Err(std::io::Error::other("injected lookup error"));
+                }
+                Ok(vec![addr])
+            })
+        };
+        let mut net = network(&mut factory, 2, format!("localhost:{}", addr.port())).await;
+        for _ in 0..40 {
+            assert_unreachable(without_time(heartbeat(&mut net, HEARTBEAT)).await);
+            assert!(net.pool.lock().await.is_empty(), "a lookup kept its place");
+        }
+        without_time(heartbeat(&mut net, HEARTBEAT)).await.unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 41);
+    }
+    assert_eq!(peer.calls(), 2);
+}
+
 /// Call the peer as a node without a leader does, until it answers. Returns the simulated time.
 /// `may_advance` gets this time before each step of the clock. It stops the clock when the network
 /// has all that a connection needs, so a slow machine does not make the time longer.
@@ -1703,32 +1810,128 @@ async fn a_call_starts_one_more_dial_each_900_ms() {
     }
 }
 
-/// A lookup that answers after the dial expires can still connect on the next dial.
+/// Each vote has its own deadline while the first lookup runs. If that dial expires before the
+/// lookup finishes, the next dial uses its answer.
 #[tokio::test]
 async fn a_lookup_that_outlasts_its_dial_still_connects() {
-    for answer_at in [28, 33, 56] {
-        let answer_at = Duration::from_secs(answer_at);
+    for (answer_at, expired) in [(28, false), (33, true), (56, true)] {
         let (peer, addr) = Peer::serve(None).await;
         let names = NameServer::at(addr, true);
         let mut net = names.network(None, addr.port()).await;
         let clock = stop_clock();
         let from = Instant::now();
-        while from.elapsed() < answer_at {
-            let call = heartbeat(&mut net, Duration::from_secs(1));
-            let (result, _) = run_clock(call, 2 * STEP, || names.asked() >= 1).await;
+
+        for ttl in [250, 450, 700].map(Duration::from_millis) {
+            let asked = names.asked();
+            let (result, took) =
+                run_clock(vote(&mut net, ttl), STEP, || names.asked() > asked).await;
             assert_unreachable(result);
+            assert_limit(took, ttl);
+            tokio::time::advance(Duration::from_secs(1)).await;
         }
-        assert!(from.elapsed() < answer_at + Duration::from_millis(1500));
-        names.change(|state| state.released = 1);
-        let took = time_to_an_answer(&mut net, |_| true).await;
-        assert!(
-            took < 2 * ELECTION,
-            "the late answer took {took:?} to reach the peer"
+        let lookups = lookup_state(&net).await;
+        assert_eq!(lookups.running_count(), 3);
+        assert_eq!(peer.calls(), 0);
+
+        tokio::time::advance(Duration::from_secs(answer_at) - from.elapsed()).await;
+        assert!(net.connected().await.is_none());
+        let remaining_dials = if expired { 0 } else { 3 };
+        assert_eq!(
+            net.pool.lock().await[&net.pool_key()].dial_count(),
+            remaining_dials
         );
+        names.change(|state| state.released = 1);
+        if expired {
+            wait_until("the first lookup to finish", || {
+                lookups.running_count() == 2
+            })
+            .await;
+            assert!(lookups.has_late_answer());
+        }
+
+        without_time(vote(&mut net, VOTE)).await.unwrap();
+        assert!(!lookups.has_late_answer());
+        if expired {
+            assert_eq!(names.asked(), 3);
+        }
         assert_eq!(peer.calls(), 1);
+        drop(net);
+        drop(names);
         drop(clock);
         tokio::time::resume();
     }
+}
+
+/// When the late answer fails to connect, the next dial resolves the changed address.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_failed_late_answer_requires_a_fresh_lookup() {
+    let old = TcpSocket::new_v4().unwrap();
+    old.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+    let old_addr = old.local_addr().unwrap();
+    let listener = TcpListener::bind(("127.0.0.3", old_addr.port()))
+        .await
+        .unwrap();
+    let new_addr = listener.local_addr().unwrap();
+    let peer = Peer::serve_on(listener, None);
+    let names = NameServer::at(old_addr, true);
+    let mut net = names.network(None, old_addr.port()).await;
+    let _clock = stop_clock();
+    hanging_dials(&mut net, 1, || names.hanging()).await;
+    let lookups = lookup_state(&net).await;
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert!(net.connected().await.is_none());
+    names.change(|state| state.released = 1);
+    wait_until("the lookup to finish", || lookups.running_count() == 0).await;
+    assert!(lookups.has_late_answer());
+
+    names.change(|state| (state.addr, state.away) = (new_addr, false));
+    assert_unreachable(without_time(heartbeat(&mut net, HEARTBEAT)).await);
+    assert_eq!(names.asked(), 1, "the failed dial used the cached address");
+    without_time(heartbeat(&mut net, HEARTBEAT)).await.unwrap();
+    assert_eq!(names.asked(), 2);
+    assert_eq!(peer.calls(), 1);
+}
+
+/// Two expired dials give different addresses. The older lookup answers last.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_older_late_answer_opens_no_socket_at_the_old_address() {
+    let old = TcpListener::bind("127.0.0.2:0").await.unwrap();
+    let old_addr = old.local_addr().unwrap();
+    let listener = TcpListener::bind(("127.0.0.3", old_addr.port()))
+        .await
+        .unwrap();
+    let new_addr = listener.local_addr().unwrap();
+    let peer = Peer::serve_on(listener, None);
+    let names = NameServer::at(old_addr, true);
+    let mut net = names.network(None, old_addr.port()).await;
+    let _clock = stop_clock();
+    hanging_dials(&mut net, 2, || names.hanging()).await;
+    let lookups = lookup_state(&net).await;
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert!(net.connected().await.is_none());
+
+    names.change(|state| (state.addr, state.also_released) = (new_addr, Some(1)));
+    wait_until("the newer lookup to finish", || {
+        lookups.running_count() == 1
+    })
+    .await;
+    names.change(|state| (state.addr, state.released) = (old_addr, 1));
+    wait_until("the older lookup to finish", || {
+        lookups.running_count() == 0
+    })
+    .await;
+
+    let mut old_socket = pin!(old.accept());
+    tokio::select! {
+        biased;
+        socket = &mut old_socket => panic!("a dial went to the old address: {socket:?}"),
+        result = without_time(heartbeat(&mut net, HEARTBEAT)) => result.unwrap(),
+    }
+    assert!(futures::poll!(&mut old_socket).is_pending());
+    assert_eq!(names.asked(), 2);
+    assert_eq!(peer.calls(), 1);
 }
 
 /// The first dial that connects is the connection of all calls. The lookups of the other dials end
@@ -1769,13 +1972,17 @@ async fn a_lookup_that_ends_after_the_shutdown_opens_no_socket() {
     let before = alive_tasks();
     hanging_dials(&mut net, 3, || names.hanging()).await;
     assert_eq!(alive_tasks(), before);
+    let pool = Arc::downgrade(&net.pool);
+    let lookups = Arc::downgrade(&lookup_state(&net).await);
 
     drop(net);
+    assert!(pool.upgrade().is_none());
     names.change(|state| state.released = usize::MAX);
-    wait_until("the end of the lookups", || names.hanging() == 0).await;
-    for _ in 0..10 {
-        real_pause().await;
-    }
+    wait_until("the last lookup to release its state", || {
+        lookups.upgrade().is_none()
+    })
+    .await;
+    assert_eq!(names.hanging(), 0);
     assert_eq!(relay.accepted.load(Ordering::SeqCst), 0);
     assert_eq!(alive_tasks(), before);
 }
@@ -1899,22 +2106,28 @@ async fn a_removed_peer_leaves_the_pool_with_its_last_lookup() {
     let mut other = network(&mut factory, 3, addr).await;
     let _clock = stop_clock();
     hanging_dials(&mut removed, 3, || names.hanging()).await;
-    tokio::time::advance(PEER_DIAL_TIMEOUT).await;
+    let key = removed.pool_key();
+    let lookups = lookup_state(&removed).await;
+    drop(removed);
+    tokio::time::advance(Duration::from_secs(31)).await;
     without_time(heartbeat(&mut other, HEARTBEAT))
         .await
         .unwrap();
-    assert_eq!(factory.pool.lock().await.len(), 2);
+    assert_eq!(factory.pool.lock().await[&key].dial_count(), 0);
+    assert_eq!(lookups.running_count(), 3);
 
     names.change(|state| state.released = usize::MAX);
-    let begun = std::time::Instant::now();
-    while factory.pool.lock().await.len() > 1 {
-        assert!(begun.elapsed() < REAL_LIMIT, "the entry stays in the pool");
-        real_pause().await;
-        tokio::time::advance(LATE_ANSWER_TTL).await;
-        without_time(heartbeat(&mut other, HEARTBEAT))
-            .await
-            .unwrap();
-    }
+    wait_until("the last lookup to finish", || lookups.running_count() == 0).await;
+    assert!(lookups.has_late_answer());
+    tokio::time::advance(Duration::from_secs(5)).await;
+    without_time(heartbeat(&mut other, HEARTBEAT))
+        .await
+        .unwrap();
+    assert!(!lookups.has_late_answer());
+    assert!(!factory.pool.lock().await.contains_key(&key));
+    let weak = Arc::downgrade(&lookups);
+    drop(lookups);
+    wait_until("the lookup state to drop", || weak.upgrade().is_none()).await;
 }
 
 /// A frozen peer completes TCP and not TLS. When it comes back at a new address, the next election

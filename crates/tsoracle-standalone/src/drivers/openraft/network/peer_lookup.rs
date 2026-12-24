@@ -296,6 +296,17 @@ impl tonic::codegen::Service<Name> for PeerResolver {
 }
 
 #[cfg(test)]
+impl PeerLookups {
+    pub(super) fn running_count(&self) -> usize {
+        self.state().running
+    }
+
+    pub(super) fn has_late_answer(&self) -> bool {
+        self.state().late_answer.is_some()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use tokio::time::timeout;
 
@@ -381,14 +392,21 @@ mod tests {
         let new_addr = SocketAddr::from(([127, 0, 0, 2], 0));
 
         let old = start(&lookups).await;
+        let older = start(&lookups).await;
         let new = start(&lookups).await;
         drop(new.reply(vec![new_addr]));
         drop(old.reply(vec![old_addr]));
+        tokio::time::advance(Duration::from_millis(4999)).await;
         assert!(matches!(lookups.next().await, NextLookup::Answer(addrs) if addrs == [new_addr]));
+        drop(older.reply(vec![old_addr]));
+        assert!(
+            lookups.is_idle(),
+            "an older lookup must not publish after consumption"
+        );
 
         let next = start(&lookups).await;
         drop(next.reply(vec![old_addr]));
-        tokio::time::advance(LATE_ANSWER_TTL).await;
+        tokio::time::advance(Duration::from_secs(5)).await;
         assert!(matches!(lookups.next().await, NextLookup::Start(_)));
     }
 }
