@@ -44,4 +44,4 @@ With `yieldpoints` off (production), the macro expands to nothing. With it on (C
 ## Related
 
 - [`fail`](https://crates.io/crates/fail) — synchronous failpoints. Use these for sites that can block their thread.
-- `tsoracle-server` / `tsoracle-driver-paxos` / others — consumers that expose `yieldpoints` features wiring `tsoracle-yieldpoint/yieldpoints` for their async paths.
+- `tsoracle-server` — a consumer that exposes a `yieldpoints` feature wiring `tsoracle-yieldpoint/yieldpoints` for its async paths.

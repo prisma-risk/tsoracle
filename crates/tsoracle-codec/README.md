@@ -4,7 +4,7 @@ The one version-prefixed `postcard` codec shared across [tsoracle](https://githu
 
 ## Why it exists
 
-Both consensus toolkits (`tsoracle-paxos-toolkit`, `tsoracle-openraft-toolkit`) carried a near-identical `encode`/`decode`/`CodecError` copy of this framing. Every persisted struct — a `Ballot`, a `HighWaterCommand` log entry, a snapshot, a Raft log record — is stamped with a leading schema-version byte; a node upgraded mid-flight that reads prior-version bytes hits a structured version mismatch rather than silently parsing them against a new struct layout. This crate is the single home for that framing.
+A crate that persists or sends `postcard` structs needs this framing, and a private `encode`/`decode`/`CodecError` copy in each one can drift. Every persisted struct — a `HighWaterCommand` log entry, a snapshot, a Raft log record — is stamped with a leading schema-version byte; a node upgraded mid-flight that reads prior-version bytes hits a structured version mismatch rather than silently parsing them against a new struct layout. This crate is the single home for that framing.
 
 ## What's in the box
 

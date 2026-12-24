@@ -24,7 +24,7 @@
 //! Candidate-endpoint worklist for the client retry loop.
 //!
 //! Owns the worklist queue, the visited-set dedup, and the
-//! push-front-on-hint steering so `crate::retry::issue_rpc` reads as a
+//! push-front-on-hint steering so `crate::retry` reads as a
 //! sequence of policy decisions rather than queue bookkeeping. The queue
 //! starts with the cached leader (if fresh) followed by the configured
 //! endpoints — see [`ChannelPool::iter_round_robin`](crate::channel_pool::ChannelPool::iter_round_robin).
@@ -64,6 +64,18 @@ impl Worklist {
             }
         }
         None
+    }
+
+    /// Whether this pass already dialed `endpoint`. A peer that names such an
+    /// endpoint as the leader gives the loop nothing to try.
+    pub(crate) fn has_visited(&self, endpoint: &str) -> bool {
+        self.visited.contains(endpoint)
+    }
+
+    /// Whether `endpoint` is in the rest of the queue, so that
+    /// [`Worklist::next`] still returns it in this pass.
+    pub(crate) fn has_queued(&self, endpoint: &str) -> bool {
+        !self.has_visited(endpoint) && self.queue.iter().any(|queued| queued == endpoint)
     }
 
     /// Steer the loop at a hinted leader by pushing it to the front of
@@ -112,6 +124,8 @@ mod tests {
     fn redirect_to_visited_endpoint_is_skipped() {
         let mut worklist = Worklist::new(vec!["a:1".into(), "b:1".into()]);
         assert_eq!(worklist.next().as_deref(), Some("a:1"));
+        assert!(worklist.has_visited("a:1"));
+        assert!(!worklist.has_visited("b:1"), "b:1 is only queued");
         worklist.redirect_to("a:1".into());
         assert_eq!(
             worklist.next().as_deref(),

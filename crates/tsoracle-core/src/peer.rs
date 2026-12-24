@@ -176,11 +176,11 @@ impl<'de> serde::Deserialize<'de> for PeerEndpoint {
 /// A known peer node and the network endpoint where its TSO service can be
 /// reached for follower-redirect hints.
 ///
-/// `node_id` is the consensus node identity (the OmniPaxos `NodeId`/pid or the
-/// openraft `NodeId`). `endpoint` is the advertised tsoracle service address
-/// surfaced via `LeaderState::Follower::leader_endpoint` when this peer is the
-/// elected leader. This is the cross-backend shape consensus drivers share so
-/// the `leader_endpoint` derivation reads the same regardless of the engine
+/// `node_id` is the consensus node identity (for example the openraft `NodeId`).
+/// `endpoint` is the advertised tsoracle service address surfaced via
+/// `LeaderState::Follower::leader_endpoint` when this peer is the elected leader.
+/// This is the cross-backend shape consensus drivers share so the
+/// `leader_endpoint` derivation reads the same regardless of the engine
 /// underneath.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

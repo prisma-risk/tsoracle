@@ -109,8 +109,7 @@ pub trait ConsensusDriver: Send + Sync + 'static {
     /// it uses is a driver-internal detail callers must not depend on:
     ///   * **Pre-check** — compare `epoch` against the driver's current term
     ///     before proposing and return [`ConsensusError::Fenced`] on mismatch.
-    ///     The paxos driver does this against its current ballot-derived epoch
-    ///     to avoid wasting a log slot on a write that would be superseded
+    ///     This avoids wasting a log slot on a write that would be superseded
     ///     downstream anyway.
     ///   * **Apply-time monotonicity + leader-forwarding** — admit the
     ///     proposal and rely on the `max(prev, at_least)` apply (above) plus

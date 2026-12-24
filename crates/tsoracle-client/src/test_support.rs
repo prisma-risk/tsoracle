@@ -80,6 +80,18 @@ pub(crate) fn make_status_with_hint(hint: tsoracle_proto::v1::LeaderHint) -> ton
     status
 }
 
+/// Build a `FAILED_PRECONDITION` status whose leader-hint trailer does not decode.
+pub(crate) fn make_status_with_malformed_hint() -> tonic::Status {
+    use tonic::metadata::{BinaryMetadataValue, MetadataKey};
+    let mut status = tonic::Status::failed_precondition("not leader");
+    let key = MetadataKey::from_bytes(tsoracle_proto::v1::LEADER_HINT_TRAILER_KEY.as_bytes())
+        .expect("static ASCII key parses");
+    status
+        .metadata_mut()
+        .insert_bin(key, BinaryMetadataValue::from_bytes(&[0xff; 4]));
+    status
+}
+
 type BoxFut<T> = Pin<Box<dyn Future<Output = Result<T, tonic::Status>> + Send>>;
 type TsHandler = Arc<dyn Fn(GetTsRequest) -> BoxFut<GetTsResponse> + Send + Sync>;
 type SeqHandler = Arc<dyn Fn(GetSeqRequest) -> BoxFut<GetSeqResponse> + Send + Sync>;

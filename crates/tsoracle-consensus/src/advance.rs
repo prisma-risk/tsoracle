@@ -99,9 +99,9 @@ mod tests {
     #[cfg(feature = "serde")]
     #[test]
     fn advance_payload_postcard_pins_at_least_varint() {
-        // Both backends embed this payload after their `Advance` variant tag,
-        // so its on-the-wire shape is a cross-backend contract: a bare varint
-        // of `at_least`, with no struct framing of its own.
+        // A driver embeds this payload after its `Advance` variant tag, so its
+        // on-the-wire shape is a contract of this crate: a bare varint of
+        // `at_least`, with no struct framing of its own.
         let payload = AdvancePayload { at_least: 5 };
         let bytes = postcard::to_stdvec(&payload).expect("serialize");
         assert_eq!(bytes, vec![5]);

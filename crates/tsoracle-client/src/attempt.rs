@@ -21,226 +21,275 @@
 //  limitations under the License.
 //
 
-//! A single `GetTs` attempt against one endpoint: the `(connect, get_ts)` pair
-//! under one `PairBudget`, transport-class channel eviction (issue #239), and
-//! the per-attempt outcome the retry loop dispatches on.
+//! One attempt of a request against one endpoint: the `(connect, request)` pair
+//! under one `PairBudget`, channel eviction for an endpoint out of service
+//! (issue #239), and the outcome that the retry loop dispatches on. [`Request`]
+//! holds the facts that differ between the RPCs.
 
+use std::fmt::Debug;
+use std::future::Future;
 use std::time::Duration;
 
+use tokio::time::Instant;
 use tsoracle_core::Epoch;
+use tsoracle_proto::v1::tso_service_client::TsoServiceClient;
 
+use crate::arrival::{ObservedChannel, StatusClass, observe};
 use crate::budget::PairBudget;
 use crate::channel_pool::ChannelPool;
 use crate::error::ClientError;
+#[cfg(feature = "tracing")]
+use crate::leader_hint::NotLeader;
 use crate::leader_hint::classify_not_leader_hint;
+use crate::pass::NotServed;
 use crate::response::{TimestampRange, decode_get_ts_response};
-use crate::retry_policy::is_transport_failure;
+
+/// An RPC that the retry loop can send. The implementations are [`GetTs`] here
+/// and the two sequence requests in [`crate::seq_attempt`].
+pub(crate) trait Request: Debug {
+    type Response;
+    type Answer;
+
+    /// Whether a second request does no harm when the first one reached a
+    /// server. Without this, a request that left the client and has no answer
+    /// is [`Attempt::Uncertain`].
+    const IS_REPEATABLE: bool;
+
+    fn send(
+        &self,
+        client: &mut TsoServiceClient<ObservedChannel>,
+    ) -> impl Future<Output = Result<tonic::Response<Self::Response>, tonic::Status>> + Send;
+
+    /// The answer and the epoch of the leader that gave it.
+    fn decode(&self, response: Self::Response) -> Result<(Self::Answer, u128), ClientError>;
+
+    /// What an error status says. The attempt asks this only for a status that
+    /// is a [`StatusClass::Answer`] of a server.
+    fn rejection(status: &tonic::Status) -> Rejection;
+}
+
+/// What the error status of a server says about the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rejection {
+    /// The server does not lead. The request changed nothing.
+    DoesNotLead,
+    /// The final answer. A second request is safe.
+    Final,
+    /// The request possibly changed the state of the server.
+    Uncertain,
+}
+
+/// Request for `count` timestamps.
+#[derive(Debug)]
+pub(crate) struct GetTs {
+    pub(crate) count: u32,
+}
+
+impl Request for GetTs {
+    type Response = tsoracle_proto::v1::GetTsResponse;
+    type Answer = TimestampRange;
+
+    /// Timestamps that no caller receives leave a gap, which the contract allows.
+    const IS_REPEATABLE: bool = true;
+
+    async fn send(
+        &self,
+        client: &mut TsoServiceClient<ObservedChannel>,
+    ) -> Result<tonic::Response<Self::Response>, tonic::Status> {
+        client
+            .get_ts(tsoracle_proto::v1::GetTsRequest { count: self.count })
+            .await
+    }
+
+    fn decode(&self, response: Self::Response) -> Result<(TimestampRange, u128), ClientError> {
+        let epoch = Epoch::from_wire(response.epoch_hi, response.epoch_lo).0;
+        decode_get_ts_response(response, self.count).map(|range| (range, epoch))
+    }
+
+    fn rejection(status: &tonic::Status) -> Rejection {
+        match status.code() {
+            tonic::Code::FailedPrecondition => Rejection::DoesNotLead,
+            _ => Rejection::Final,
+        }
+    }
+}
 
 /// Per-attempt outcome the retry loop dispatches on.
 #[cfg_attr(test, derive(Debug))]
-pub(crate) enum AttemptOutcome {
-    Ok {
-        /// Compact validated range decoded from `GetTsResponse`; expanded to
-        /// per-waiter `Vec<Timestamp>`s only in `driver::deliver`.
-        range: TimestampRange,
-        /// Leader epoch carried in `GetTsResponse` (reassembled from the
-        /// `epoch_hi`/`epoch_lo` halves). Plumbed to
+pub(crate) enum Attempt<T> {
+    Served {
+        answer: T,
+        /// Leader epoch carried in the response. Plumbed to
         /// `ChannelPool::record_success` so the cache can compare it
         /// against future `LeaderHint` epochs.
         epoch: u128,
     },
-    LeaderHint {
-        endpoint: String,
-        /// `None` only when the server omitted the leader epoch from the
-        /// `LeaderHint` payload (a paxos backend, or an older openraft
-        /// server). Once populated, the cache uses it as the upper bound
-        /// future hints must meet to be honored.
-        epoch: Option<u128>,
-    },
-    /// A reachable peer returned `FAILED_PRECONDITION` with **no** leader-hint
-    /// trailer: it cannot redirect us because no leader is known yet. Distinct
-    /// from `HintUnusable` (which carries an actionable-but-unfollowable hint)
-    /// so the retry loop can ride out an in-progress election. Carries the
-    /// originating status as `last_err`.
-    NoLeaderYet(tonic::Status),
-    /// A NOT_LEADER carrying a hint the client could not follow. `reason`
-    /// distinguishes transient cluster flux the loop rides out (`StaleEpoch`)
-    /// from a deterministic rejection it must keep failing fast on
-    /// (`Rejected`). Carries the originating `FAILED_PRECONDITION` so a
-    /// worklist that empties after only unusable hints surfaces the real
-    /// NOT_LEADER rather than the misleading `NoReachableEndpoints` fallback.
-    HintUnusable {
-        status: tonic::Status,
-        reason: HintUnusableReason,
-    },
-    Err(ClientError),
+    NotServed(NotServed),
+    /// The request left the client and possibly changed the state of the
+    /// server. No code can send it again.
+    Uncertain,
 }
 
-/// Why a decoded leader hint could not be followed — selects the retry loop's
-/// reaction (ride out the election vs. fail fast).
-#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
-pub(crate) enum HintUnusableReason {
-    /// A well-formed hint that could not outrank the cached leader (a strictly
-    /// lower epoch, or an epoch-less hint to an off-list endpoint). Transient
-    /// cluster flux — an election signal the loop rides out (issue #340).
-    StaleEpoch,
-    /// A NOT_LEADER the client could not act on for a deterministic reason: a
-    /// malformed trailer, or a plaintext hint dropped under `tls_config`. Not
-    /// an election — the loop must keep failing fast.
-    Rejected,
-}
-
-pub(crate) async fn attempt(
+/// Send `request` to `endpoint` one time. `budget` bounds the whole
+/// `(connect, request)` pair.
+pub(crate) async fn attempt<R: Request>(
     pool: &ChannelPool,
     endpoint: &str,
-    count: u32,
+    request: &R,
     budget: Duration,
-) -> AttemptOutcome {
-    // `budget` bounds the whole `(connect, get_ts)` pair, not each phase
-    // independently. `PairBudget` anchors one deadline up front so a slow
-    // connect eats into the time left for `get_ts` instead of each phase
-    // getting a fresh full budget — which would let one attempt run for up to
-    // `2 * budget` and overrun `overall_deadline` before `max_attempts` is
-    // reached.
+) -> Attempt<R::Answer> {
+    let asked_at = Instant::now();
+    // `PairBudget` anchors one deadline up front so a slow connect eats into
+    // the time left for the request instead of each phase getting a fresh full
+    // budget — which would let one attempt run for up to `2 * budget` and
+    // overrun `overall_deadline` before `max_attempts` is reached.
     let pair = PairBudget::start(budget);
-    // Keep the channel's cell handle for the whole RPC: a transport-class
-    // failure below hands this exact cell to `evict_if_current` so the dead
+    // Keep the channel's cell handle for the whole RPC: a failure
+    // below hands this exact cell to `evict_if_current` so the dead
     // channel is dropped without racing a concurrent re-dial (issue #239).
-    let (mut client, cell) =
-        match tokio::time::timeout(budget, pool.client_with_cell(endpoint)).await {
-            Ok(Ok(leased)) => leased,
-            Ok(Err(err)) => {
-                #[cfg(feature = "metrics")]
-                metrics::counter!(
-                    "tsoracle.client.retries.total",
-                    "reason" => "connect_failure",
-                )
-                .increment(1);
-                #[cfg(feature = "tracing")]
-                tracing::debug!(
-                    endpoint = %endpoint,
-                    error = %err,
-                    "tsoracle-client: connect failed; advancing worklist",
-                );
-                // No channel was leased, so there is nothing to evict.
-                return AttemptOutcome::Err(err);
-            }
-            Err(_) => {
-                #[cfg(feature = "metrics")]
-                metrics::counter!(
-                    "tsoracle.client.retries.total",
-                    "reason" => "deadline_exceeded",
-                )
-                .increment(1);
-                #[cfg(feature = "tracing")]
-                tracing::debug!(
-                    endpoint = %endpoint,
-                    budget_ms = budget.as_millis() as u64,
-                    "tsoracle-client: connect exceeded per_attempt_deadline",
-                );
-                // No channel was leased, so there is nothing to evict.
-                return AttemptOutcome::Err(ClientError::Rpc(tonic::Status::deadline_exceeded(
-                    format!("connect exceeded per_attempt_deadline of {budget:?}"),
-                )));
-            }
-        };
-    // Give `get_ts` only what the connect phase left of the pair's budget.
+    let connected = tokio::time::timeout(budget, pool.channel_with_cell(endpoint))
+        .await
+        .unwrap_or_else(|_| {
+            Err(ClientError::Rpc(tonic::Status::deadline_exceeded(format!(
+                "connect exceeded per_attempt_deadline of {budget:?}"
+            ))))
+        });
+    let (channel, cell) = match connected {
+        Ok(leased) => leased,
+        Err(err) => {
+            #[cfg(feature = "metrics")]
+            count_retry(match &err {
+                ClientError::Rpc(_) => "deadline_exceeded",
+                _ => "connect_failure",
+            });
+            #[cfg(feature = "tracing")]
+            tracing::debug!(
+                endpoint = %endpoint,
+                budget_ms = budget.as_millis() as u64,
+                error = %err,
+                "tsoracle-client: connect failed; advancing worklist",
+            );
+            // No channel was leased, so there is nothing to evict, and no
+            // request left the client.
+            return Attempt::NotServed(match err {
+                ClientError::InvalidEndpoint(_) => NotServed::Unusable(err),
+                _ => {
+                    pool.distrust(endpoint, asked_at);
+                    NotServed::NoAnswer(err)
+                }
+            });
+        }
+    };
+    // Give the request only what the connect phase left of the pair's budget.
     // `PairBudget::remaining` floors at zero, so a connect that consumed the
     // whole budget yields an immediate timeout rather than a fresh one.
     let rpc_budget = pair.remaining();
-    let rpc = client.get_ts(tsoracle_proto::v1::GetTsRequest { count });
-    // Each post-connect failure path produces the error here, then falls
-    // through to the single eviction decision below — so the
-    // "transport-class ⇒ evict the cached channel" invariant (issue #239)
-    // lives in exactly one auditable place instead of being duplicated at
-    // each failure site. The success and NOT_LEADER paths return early: a
-    // healthy channel is never evicted.
-    let err = match tokio::time::timeout(rpc_budget, rpc).await {
-        Ok(Ok(response)) => {
-            let inner = response.into_inner();
-            // Capture before `decode_get_ts_response` consumes the message —
-            // it returns only the timestamp vector, but the cache needs the
-            // epoch from the same response to gate future `LeaderHint`
-            // arrivals.
-            let epoch = Epoch::from_wire(inner.epoch_hi, inner.epoch_lo).0;
-            return match decode_get_ts_response(inner, count) {
-                Ok(range) => AttemptOutcome::Ok { range, epoch },
-                Err(err) => {
-                    #[cfg(feature = "metrics")]
-                    metrics::counter!(
-                        "tsoracle.client.retries.total",
-                        "reason" => "decode_error",
-                    )
-                    .increment(1);
-                    // A decode error means the server answered over a healthy
-                    // connection with a malformed payload — not a transport
-                    // failure — so the channel is kept (this early return
-                    // skips the eviction tail).
-                    AttemptOutcome::Err(err)
-                }
-            };
-        }
-        Ok(Err(status)) if status.code() == tonic::Code::FailedPrecondition => {
-            #[cfg(feature = "metrics")]
-            metrics::counter!("tsoracle.client.not_leader.total").increment(1);
-            #[cfg(feature = "metrics")]
-            metrics::counter!(
-                "tsoracle.client.retries.total",
-                "reason" => "not_leader",
-            )
-            .increment(1);
-            // NOT_LEADER is an application redirect over a healthy channel,
-            // not a transport failure; classify it and return without
-            // touching the cached channel.
-            return classify_not_leader_hint(pool, endpoint, status);
-        }
+    let (mut client, arrival) = observe(channel);
+    let answer = tokio::time::timeout(rpc_budget, request.send(&mut client)).await;
+    let (status, class) = match answer {
+        Ok(Ok(response)) => return decode(request, response.into_inner()),
         Ok(Err(status)) => {
-            #[cfg(feature = "metrics")]
-            metrics::counter!(
-                "tsoracle.client.retries.total",
-                "reason" => "transport",
-            )
-            .increment(1);
+            let class = arrival.classify(&status);
             #[cfg(feature = "tracing")]
             tracing::debug!(
                 endpoint = %endpoint,
                 code = ?status.code(),
-                "tsoracle-client: RPC failed; advancing worklist",
+                ?class,
+                "tsoracle-client: RPC failed",
             );
-            ClientError::Rpc(status)
+            (status, class)
         }
         Err(_) => {
-            #[cfg(feature = "metrics")]
-            metrics::counter!(
-                "tsoracle.client.retries.total",
-                "reason" => "deadline_exceeded",
-            )
-            .increment(1);
             #[cfg(feature = "tracing")]
             tracing::debug!(
                 endpoint = %endpoint,
                 budget_ms = rpc_budget.as_millis() as u64,
                 "tsoracle-client: RPC exceeded its share of per_attempt_deadline",
             );
-            // A timed-out RPC surfaces as `DeadlineExceeded`, which
-            // `is_transport_failure` classifies as transport-class — so the
-            // shared eviction tail below drops the (possibly half-open,
-            // black-holing) channel just as the dedicated arm used to.
-            ClientError::Rpc(tonic::Status::deadline_exceeded(format!(
+            let status = tonic::Status::deadline_exceeded(format!(
                 "rpc exceeded its share of per_attempt_deadline \
                  ({rpc_budget:?} of {budget:?})"
-            )))
+            ));
+            (status, StatusClass::OutOfService)
         }
     };
-    // Single eviction point for every post-connect RPC failure: drop the
-    // cached channel only on a transport-class failure (the connection looks
-    // dead — issue #239). A non-transport status (`Internal`, etc.) means the
-    // channel is healthy and the server merely returned an error, so it is
-    // kept.
-    if is_transport_failure(&err) {
-        pool.evict_if_current(endpoint, &cell);
+    let rejection = match class {
+        // Single decision point for every RPC that no server took care of: the
+        // connection looks dead (issue #239), so the cached channel is dropped,
+        // and the endpoint is no longer the first one that a call asks. In each
+        // other class a server used the channel, which is kept.
+        StatusClass::OutOfService => {
+            pool.evict_if_current(endpoint, &cell);
+            pool.distrust(endpoint, asked_at);
+            if !R::IS_REPEATABLE {
+                return Attempt::Uncertain;
+            }
+            #[cfg(feature = "metrics")]
+            count_retry(match status.code() {
+                tonic::Code::DeadlineExceeded => "deadline_exceeded",
+                _ => "transport",
+            });
+            return Attempt::NotServed(NotServed::NoAnswer(ClientError::Rpc(status)));
+        }
+        StatusClass::Answer => R::rejection(&status),
+        // The next answer of this server is not better. As in `decode` below, the
+        // server possibly committed the request.
+        StatusClass::Unreadable if R::IS_REPEATABLE => Rejection::Final,
+        StatusClass::Unreadable => Rejection::Uncertain,
+    };
+    match rejection {
+        Rejection::DoesNotLead => {
+            #[cfg(feature = "metrics")]
+            {
+                metrics::counter!("tsoracle.client.not_leader.total").increment(1);
+                count_retry("not_leader");
+            }
+            // The refusal itself is a reason to distrust the endpoint. Record
+            // it before the hint, which the cache then judges.
+            pool.distrust(endpoint, asked_at);
+            let reason = classify_not_leader_hint(pool, endpoint, status);
+            #[cfg(feature = "tracing")]
+            if let NotLeader::LeaderHint {
+                endpoint: leader,
+                epoch,
+            } = &reason
+            {
+                tracing::debug!(
+                    from = %endpoint,
+                    to = %leader,
+                    hint_epoch = ?epoch,
+                    "tsoracle-client: a peer names the leader",
+                );
+            }
+            Attempt::NotServed(NotServed::DoesNotLead(reason))
+        }
+        Rejection::Final => {
+            #[cfg(feature = "metrics")]
+            count_retry("transport");
+            Attempt::NotServed(NotServed::Final(ClientError::Rpc(status)))
+        }
+        Rejection::Uncertain => Attempt::Uncertain,
     }
-    AttemptOutcome::Err(err)
+}
+
+/// Validate a success. A malformed one came over a healthy connection, so the
+/// channel is kept. For a request that is not repeatable, the server possibly
+/// committed it, and the client does not know what it committed.
+fn decode<R: Request>(request: &R, response: R::Response) -> Attempt<R::Answer> {
+    match request.decode(response) {
+        Ok((answer, epoch)) => Attempt::Served { answer, epoch },
+        Err(_) if !R::IS_REPEATABLE => Attempt::Uncertain,
+        Err(err) => {
+            #[cfg(feature = "metrics")]
+            count_retry("decode_error");
+            Attempt::NotServed(NotServed::Final(err))
+        }
+    }
+}
+
+#[cfg(feature = "metrics")]
+fn count_retry(reason: &'static str) {
+    metrics::counter!("tsoracle.client.retries.total", "reason" => reason).increment(1);
 }
 
 #[cfg(test)]
@@ -306,11 +355,11 @@ mod tests {
         let pool = ChannelPool::new(vec!["ignored:1".into()], Some(connector), false, policy);
 
         let start = std::time::Instant::now();
-        let outcome = attempt(&pool, "ignored:1", 1, budget).await;
+        let outcome = attempt(&pool, "ignored:1", &GetTs { count: 1 }, budget).await;
         let elapsed = start.elapsed();
 
         assert!(
-            matches!(outcome, AttemptOutcome::Err(_)),
+            matches!(outcome, Attempt::NotServed(_)),
             "a hanging RPC must surface as Err, got {outcome:?}",
         );
         assert!(
@@ -322,7 +371,7 @@ mod tests {
 
     /// A connector that counts its invocations and yields the channel built by
     /// `build`. The count is the observable proxy for "did `attempt` re-dial":
-    /// an evicted channel forces a fresh `client_with_cell` cache miss (and
+    /// an evicted channel forces a fresh `channel_with_cell` cache miss (and
     /// thus a new connector call), while a retained channel is reused without
     /// one. Keeps the eviction tests from reaching into the pool's private
     /// channel map.
@@ -362,12 +411,12 @@ mod tests {
         );
 
         let budget = Duration::from_millis(200);
-        let first = attempt(&pool, "dead:1", 1, budget).await;
+        let first = attempt(&pool, "dead:1", &GetTs { count: 1 }, budget).await;
         assert!(
-            matches!(first, AttemptOutcome::Err(_)),
+            matches!(first, Attempt::NotServed(_)),
             "a closed port must fail the RPC, got {first:?}",
         );
-        let _second = attempt(&pool, "dead:1", 1, budget).await;
+        let _second = attempt(&pool, "dead:1", &GetTs { count: 1 }, budget).await;
 
         assert_eq!(
             connect_count.load(Ordering::SeqCst),
@@ -406,12 +455,12 @@ mod tests {
         );
 
         let budget = Duration::from_secs(2);
-        let first = attempt(&pool, "server:1", 1, budget).await;
+        let first = attempt(&pool, "server:1", &GetTs { count: 1 }, budget).await;
         assert!(
-            matches!(first, AttemptOutcome::Err(_)),
+            matches!(first, Attempt::NotServed(_)),
             "Internal must surface as Err, got {first:?}",
         );
-        let _second = attempt(&pool, "server:1", 1, budget).await;
+        let _second = attempt(&pool, "server:1", &GetTs { count: 1 }, budget).await;
 
         assert_eq!(
             connect_count.load(Ordering::SeqCst),
@@ -452,12 +501,12 @@ mod tests {
         );
 
         let budget = Duration::from_millis(200);
-        let first = attempt(&pool, "hang:1", 1, budget).await;
+        let first = attempt(&pool, "hang:1", &GetTs { count: 1 }, budget).await;
         assert!(
-            matches!(first, AttemptOutcome::Err(_)),
+            matches!(first, Attempt::NotServed(_)),
             "a hung RPC must surface as Err, got {first:?}",
         );
-        let _second = attempt(&pool, "hang:1", 1, budget).await;
+        let _second = attempt(&pool, "hang:1", &GetTs { count: 1 }, budget).await;
 
         assert_eq!(
             connect_count.load(Ordering::SeqCst),
@@ -506,12 +555,12 @@ mod tests {
         );
 
         let budget = Duration::from_secs(2);
-        let first = attempt(&pool, "server:1", 1, budget).await;
+        let first = attempt(&pool, "server:1", &GetTs { count: 1 }, budget).await;
         assert!(
-            matches!(first, AttemptOutcome::Err(_)),
+            matches!(first, Attempt::NotServed(_)),
             "a malformed payload must surface as Err, got {first:?}",
         );
-        let _second = attempt(&pool, "server:1", 1, budget).await;
+        let _second = attempt(&pool, "server:1", &GetTs { count: 1 }, budget).await;
         assert_eq!(
             connect_count.load(Ordering::SeqCst),
             1,
