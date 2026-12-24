@@ -32,4 +32,5 @@ mod lost_leader;
 mod nodes;
 mod passes;
 mod sequence_sends;
+mod shared_client;
 mod waiting_clients;

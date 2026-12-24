@@ -481,6 +481,9 @@ fn clone_client_error(error: &ClientError) -> ClientError {
 }
 
 #[cfg(test)]
+mod shared_requests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use parking_lot::Mutex;
