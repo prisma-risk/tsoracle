@@ -130,8 +130,9 @@ jobs:
           # its default to offline for this reason.)
           git config --global gitsign.rekorMode offline
       # The release step below sets a publish-age override. This check stops the job if the
-      # override would let a young third-party version into a packaged Cargo.lock.
-      - name: check that the publish-age override lets in no young third-party version
+      # override would let a young third-party version into a packaged Cargo.lock, or if a crate to
+      # publish does not build with the workspace crates that are on crates.io.
+      - name: check the locks and the build of the crates to publish
         run: python3 scripts/check-release-locks.py
       - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b  # v0.5
         id: release-plz

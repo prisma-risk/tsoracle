@@ -27,11 +27,11 @@
 //! byte lets us evolve the wire format without an explicit migration when both
 //! sides of an upgrade run mixed versions briefly.
 //!
-//! The framing itself lives in the shared [`tsoracle_codec`] crate, re-used
-//! verbatim by the paxos toolkit. The version constants ([`MIN_READABLE_VERSION`],
-//! [`MAX_READABLE_VERSION`], [`BASELINE_WRITE_VERSION`]) and the runtime
-//! [`ActiveWriteVersion`] cell are owned here, so this toolkit's wire/on-disk
-//! format versions independently of the others.
+//! The framing itself lives in the shared [`tsoracle_codec`] crate. The version
+//! constants ([`MIN_READABLE_VERSION`], [`MAX_READABLE_VERSION`],
+//! [`BASELINE_WRITE_VERSION`]) and the runtime [`ActiveWriteVersion`] cell are
+//! owned here, so this toolkit's wire/on-disk format versions independently of
+//! the others.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -99,8 +99,8 @@ pub const LEASE_WRITE_VERSION: u8 = 7;
 ///
 /// There is deliberately no persisted copy of this value. The state machine
 /// reaches storage only through its opaque snapshot store and cannot write the
-/// log store's meta column family, and a separate non-synced counter would
-/// reintroduce the barrier-seq durability hazard. Durability comes from the raft
+/// log store's meta column family, and a separate non-synced counter could be
+/// older than the records on disk after a crash. Durability comes from the raft
 /// log (a committed `SetFormatVersion` entry is fsynced and re-applied
 /// deterministically on restart) and the snapshot's leading frame byte; recovery
 /// re-seeds the cell from that durable evidence via [`recover_active_write_version`].
@@ -166,9 +166,9 @@ impl Default for ActiveWriteVersion {
 /// activation is the raft log itself (the entry is fsynced and re-applied
 /// deterministically on restart, re-establishing the cell through P5's apply) and
 /// the snapshot's leading frame byte (snapshots are encoded at the active write
-/// version, carrying it across log purge). This mirrors the project's barrier-seq
-/// rule: a safety-critical recovery value derives from fsynced written state, not
-/// a non-synced side counter or unapplied log presence.
+/// version, carrying it across log purge). A safety-critical recovery value
+/// derives from fsynced written state, not from a non-synced side counter or
+/// unapplied log presence.
 pub fn recover_active_write_version(
     snapshot_leading_byte: Option<u8>,
     highest_log_record_byte: Option<u8>,

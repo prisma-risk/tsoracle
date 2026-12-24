@@ -24,11 +24,11 @@
 //! Leader epoch — opaque monotonic identifier chosen by the consensus driver.
 //!
 //! The width is `u128` so a driver can encode its full leadership identity
-//! without truncation. The paxos driver packs an OmniPaxos `Ballot`'s
-//! `(config_id: u32, n: u32, pid: u64)` — 128 bits — losslessly; raft-style
-//! drivers use the low bits for a `u64` term. The fence compares epochs by
-//! equality and the client's leader cache orders them, so the encoding a
-//! driver chooses must be both injective and monotonic.
+//! without truncation. A driver whose leader identity has several parts (for
+//! example a configuration id, a round and a node id) packs all of them;
+//! raft-style drivers use the low bits for a `u64` term. The fence compares
+//! epochs by equality and the client's leader cache orders them, so the
+//! encoding a driver chooses must be both injective and monotonic.
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

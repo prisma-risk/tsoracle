@@ -104,6 +104,10 @@ pub struct RetryPolicy {
     ///
     /// The timestamp calls of one client share their requests. The time that a
     /// call waits behind the request of other callers counts too.
+    /// A call that waited there can end with the "not leader" error although a
+    /// new leader serves since some seconds. The error is safe: the call took
+    /// no timestamp that another call gets. A longer time makes it less
+    /// probable.
     ///
     /// A sequence call starts no new attempt in the last `per_attempt_deadline`
     /// of this time, so it can report earlier that no leader serves.

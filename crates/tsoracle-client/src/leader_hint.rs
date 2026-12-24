@@ -37,7 +37,7 @@ pub(crate) enum NotLeader {
     LeaderHint {
         endpoint: String,
         /// `None` only when the server omitted the leader epoch from the
-        /// `LeaderHint` payload (a paxos backend, or an older openraft
+        /// `LeaderHint` payload (a driver with no epoch, or an older openraft
         /// server). Once populated, the cache uses it as the upper bound
         /// future hints must meet to be honored.
         #[cfg_attr(not(any(test, feature = "tracing")), allow(dead_code))]
@@ -465,7 +465,7 @@ mod tests {
         assert_eq!(pool.cached_leader().as_deref(), Some("a:1"));
     }
 
-    /// A hint that carries no `leader_epoch` (a paxos backend, or an older
+    /// A hint that carries no `leader_epoch` (a driver with no epoch, or an older
     /// openraft server) is accepted unconditionally so the client remains
     /// useful during a mixed-version deployment.
     #[test]

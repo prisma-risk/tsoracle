@@ -15,14 +15,14 @@ If you don't need HA — local demo, embedded use, "downtime is acceptable" — 
 
 `StoppedFileState::open(dir)` takes the existing native lock read-only without initialization. `guard.receipt()` validates and exports reservation, complete retained leases and dense counters with a versioned SHA-256 inventory. Keep the guard alive through copying and hash verification. Missing required files, unknown or temporary entries, corruption, replacement of the lock and lock contention refuse. Absent lazy dense and lease files mean empty sets and are explicitly recorded in the inventory. The additive library API is unconditional. The CLI exposes `tsoracle export file --state-dir <dir> --compact` only with `stopped-state-export` and `file`. See the [capture and recovery contract](https://github.com/prisma-risk/tsoracle/blob/main/docs/stopped-file-export.md).
 
-## When to use this vs HA drivers
+## When to use this vs an HA driver
 
 This driver is the right choice when:
 - A single process is acceptable (demo, embedded, test fixture).
 - An outage of the timestamp oracle is acceptable (no replication = no automatic failover).
 - The fsync-per-advance cost fits your throughput budget.
 
-For HA, see [`tsoracle-driver-openraft`](https://crates.io/crates/tsoracle-driver-openraft) or [`tsoracle-driver-paxos`](https://crates.io/crates/tsoracle-driver-paxos). The [`docs/consensus-integration.md`](https://github.com/prisma-risk/tsoracle/blob/main/docs/consensus-integration.md#choosing-a-driver) "Choosing a driver" section covers the tradeoffs.
+For HA, see [`tsoracle-driver-openraft`](https://crates.io/crates/tsoracle-driver-openraft). The [`docs/consensus-integration.md`](https://github.com/prisma-risk/tsoracle/blob/main/docs/consensus-integration.md#choosing-a-driver) "Choosing a driver" section covers the tradeoffs.
 
 ## Feature flags
 

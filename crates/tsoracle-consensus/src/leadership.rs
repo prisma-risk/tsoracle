@@ -57,8 +57,8 @@ pub enum LeaderState {
     /// emissions from one node, MUST be non-decreasing. Clients gate redirects
     /// on it (`compare_and_set_leader`): a hint whose epoch cannot outrank the
     /// cached leader is dropped, so a regressing epoch makes clients drop valid
-    /// redirects (or, the other way, admit a stale one). Raft/Paxos terms are
-    /// monotonic per node, so the shipped drivers satisfy this by construction;
+    /// redirects (or, the other way, admit a stale one). Raft terms are
+    /// monotonic per node, so the openraft driver satisfies this by construction;
     /// `None` (an epoch-less hint) is always permitted and gates nothing.
     Follower {
         leader_endpoint: Option<PeerEndpoint>,
