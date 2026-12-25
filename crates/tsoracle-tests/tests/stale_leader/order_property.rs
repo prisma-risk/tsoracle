@@ -28,6 +28,7 @@ use std::cell::RefCell;
 use std::time::Duration;
 
 use proptest::prelude::*;
+use proptest::sample::Index;
 use proptest::test_runner::{TestCaseError, TestError, TestRunner};
 
 use crate::answers::Client;
@@ -96,10 +97,33 @@ fn step() -> impl Strategy<Value = Step> {
 
 /// Steps with a pause after each one. A short pause gives the next fault in the middle of the
 /// change that the one before it started.
+///
+/// One of the steps at a random place is always a lease. Without a lease, a case does not test the
+/// rule that a frontier stays below each live lease.
 fn steps() -> impl Strategy<Value = Vec<Step>> {
-    let pause = prop_oneof![milliseconds(0..60), milliseconds(60..900)].prop_map(Step::Pause);
-    prop::collection::vec((step(), pause), 3..14)
-        .prop_map(|steps| steps.into_iter().flat_map(<[Step; 2]>::from).collect())
+    let pause = || prop_oneof![milliseconds(0..60), milliseconds(60..900)].prop_map(Step::Pause);
+    let lease = milliseconds(LEASE_TTL_MS).prop_map(Step::Lease);
+    let others = prop::collection::vec((step(), pause()), 3..14);
+    (others, (lease, pause()), any::<Index>()).prop_map(|(mut steps, lease, place)| {
+        steps.insert(place.index(steps.len() + 1), lease);
+        steps.into_iter().flat_map(<[Step; 2]>::from).collect()
+    })
+}
+
+/// The first case of each run is always the same. A healthy leader grants a lease that stays live
+/// while the lead moves two times: a transfer, and the isolation of the new leader.
+fn first_case() -> Vec<Step> {
+    let successor = NODES[1];
+    vec![
+        Step::Lease(Duration::from_millis(LEASE_TTL_MS.end - 1)),
+        Step::Pause(Duration::from_millis(500)),
+        Step::Transfer(successor),
+        Step::Pause(Duration::from_secs(1)),
+        Step::Isolate(successor),
+        Step::Pause(Duration::from_secs(2)),
+        Step::Heal,
+        Step::Pause(Duration::from_secs(1)),
+    ]
 }
 
 /// The faults that a test can cause in a cluster.
@@ -227,7 +251,7 @@ fn run_case<F: Faults>(steps: &[Step], version: Confirmation) -> History {
         .block_on(run::<F>(steps, version))
 }
 
-/// What all cases of a property together did. A property without faults proves nothing.
+/// What some cases of a property together did. A property without faults proves nothing.
 #[derive(Debug, Default)]
 struct Coverage {
     cases: u32,
@@ -236,7 +260,36 @@ struct Coverage {
     leases: usize,
 }
 
-fn check_order_rule<F: Faults>() -> Coverage {
+impl Coverage {
+    fn add(&mut self, history: &History) {
+        self.cases += 1;
+        self.changes += history.changes_of_the_leader();
+        self.refusals += history.refusals();
+        self.leases += history.leases();
+    }
+
+    fn assert_complete(&self, cases: &str) {
+        println!("{cases}: {self:?}");
+        assert!(
+            self.changes > 0 && self.refusals > 0 && self.leases > 0,
+            "{cases} must have a change of the leader, a refusal and a lease: {self:?}"
+        );
+    }
+}
+
+/// Check the first case. It has each kind of event by itself, whatever the random cases do.
+fn check_first_case<F: Faults>() {
+    let steps = first_case();
+    let history = run_case::<F>(&steps, Confirmation::Real);
+    if let Err(reason) = history.check() {
+        panic!("{reason}\nafter {steps:#?}");
+    }
+    let mut coverage = Coverage::default();
+    coverage.add(&history);
+    coverage.assert_complete("the first case");
+}
+
+fn check_random_cases<F: Faults>() {
     let mut config = ProptestConfig {
         failure_persistence: None,
         ..ProptestConfig::default()
@@ -247,17 +300,11 @@ fn check_order_rule<F: Faults>() -> Coverage {
     let coverage = RefCell::new(Coverage::default());
     let outcome = TestRunner::new(config).run(&steps(), |steps| {
         let history = run_case::<F>(&steps, Confirmation::Real);
-        let mut coverage = coverage.borrow_mut();
-        coverage.cases += 1;
-        coverage.changes += history.changes_of_the_leader();
-        coverage.refusals += history.refusals();
-        coverage.leases += history.leases();
+        coverage.borrow_mut().add(&history);
         history.check().map_err(TestCaseError::fail)
     });
-    let coverage = coverage.into_inner();
-    println!("{coverage:?}");
     match outcome {
-        Ok(()) => coverage,
+        Ok(()) => coverage.into_inner().assert_complete("the random cases"),
         Err(TestError::Fail(reason, steps)) => panic!("{reason}\nafter {steps:#?}"),
         Err(TestError::Abort(reason)) => panic!("no case: {reason}"),
     }
@@ -265,8 +312,8 @@ fn check_order_rule<F: Faults>() -> Coverage {
 
 #[test]
 fn openraft_answers_follow_the_order_of_the_calls() {
-    let coverage = check_order_rule::<Cluster>();
-    assert!(coverage.changes > 0 && coverage.refusals > 0 && coverage.leases > 0);
+    check_first_case::<Cluster>();
+    check_random_cases::<Cluster>();
 }
 
 /// The model finds the fault of servers that answer without a confirmation. The first leader
