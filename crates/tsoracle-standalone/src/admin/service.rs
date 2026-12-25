@@ -26,7 +26,6 @@
 
 use std::sync::Arc;
 
-use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status};
 
 use crate::admin::{AdminError, MembershipAdmin, NewMember};
@@ -306,10 +305,12 @@ pub(crate) async fn serve_admin(
             std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string())
         })?;
     }
-    let handle = crate::TransportHandle::spawn_supervised("admin server", fatal, move |shutdown| {
-        builder
-            .add_service(service)
-            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
-    });
+    let handle = crate::TransportHandle::spawn_supervised_grpc(
+        "admin server",
+        fatal,
+        builder,
+        tonic::service::Routes::new(service),
+        listener,
+    );
     Ok((handle, bound))
 }

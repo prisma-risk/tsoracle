@@ -73,6 +73,8 @@ jobs:
       - name: wait for cluster formation (insecure cell, TCP readiness)
         run: kubectl rollout status statefulset/tsoracle --timeout=300s
       - name: run e2e assertions — insecure cell (cold-start + soak + sigkill + dynamic membership)
+        env:
+          SERVER_LOG_DIR: ${{ runner.temp }}/server-logs/insecure
         run: ./e2e/kube/run-assertions.sh
       # NetworkPolicy probe: the chart's NetworkPolicy (introduced in PR #452)
       # restricts the peer port to sibling replicas while leaving the client
@@ -136,6 +138,7 @@ jobs:
         env:
           RELEASE: tsoracle-tls
           JOB_DIR: ${{ github.workspace }}/e2e/kube/driver/tls
+          SERVER_LOG_DIR: ${{ runner.temp }}/server-logs/tls
         run: ./e2e/kube/run-assertions.sh
       # Same probe as the insecure cell but pointed at the TLS-cell release.
       # The chart's NetworkPolicy is independent of TLS, so the assertion is
@@ -147,6 +150,15 @@ jobs:
           TARGET_NAMESPACE: e2e-tls
           PROBE_NAMESPACE: e2e-netpol-probe-tls
         run: ./e2e/kube/probe/run-netpol-probe.sh
+
+      - name: upload server logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: kube-e2e-server-logs-${{ github.run_id }}
+          path: ${{ runner.temp }}/server-logs
+          retention-days: 14
+          if-no-files-found: ignore
 
       - name: dump diagnostics on failure
         if: failure()

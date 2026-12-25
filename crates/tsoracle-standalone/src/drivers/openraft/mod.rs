@@ -28,11 +28,11 @@ pub(crate) mod network;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use openraft::error::RaftError;
 use openraft::{Config, Raft};
 use rocksdb::{ColumnFamilyDescriptor, DB, Options};
-use tokio_stream::wrappers::TcpListenerStream;
 use tsoracle_consensus::ConsensusDriver;
 use tsoracle_driver_openraft::{
     HighWaterStateMachine, OpenraftDriver, OpenraftLogCodec, OpenraftPeer, RocksdbSnapshotStore,
@@ -53,6 +53,41 @@ const META_CF: &str = "raft_meta";
 const SNAP_CF: &str = "raft_snapshot";
 const MAX_CONCURRENT_STREAMS: u32 = 256;
 const MAX_FRAME_SIZE: u32 = 64 * 1024;
+/// Limit of the wait for the last database owner at the end of a stop. A vote in flight to a peer
+/// that hangs keeps an owner for about one second.
+const STORAGE_RELEASE_LIMIT: Duration = Duration::from_secs(3);
+
+pub(crate) struct StorageShutdown {
+    raft: Raft<TypeConfig, HighWaterStateMachine>,
+    db: Arc<DB>,
+}
+
+impl StorageShutdown {
+    pub(crate) async fn finish(self, storage_owned_by_node: bool) {
+        let Self { raft, db } = self;
+        if let Err(error) = raft.try_shutdown().await {
+            tracing::error!(?error, "Raft core failed during shutdown");
+        }
+        drop(raft);
+        if storage_owned_by_node {
+            // Raft joins its core but the storage workers can finish later. Keep the final
+            // reference so dropping it here closes RocksDB before returning. A caller can also
+            // own the database through a leadership stream, so this wait needs a limit.
+            let released = tokio::time::timeout(STORAGE_RELEASE_LIMIT, async {
+                while Arc::strong_count(&db) > 1 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await;
+            if released.is_err() {
+                tracing::warn!(
+                    limit = ?STORAGE_RELEASE_LIMIT,
+                    "the stopped node leaves its database open; a caller still holds a handle or a leadership stream",
+                );
+            }
+        }
+    }
+}
 
 fn open_rocksdb(dir: &std::path::Path) -> Result<Arc<DB>, StandaloneError> {
     let mut opts = Options::default();
@@ -202,13 +237,12 @@ async fn build_openraft_inner(
                 source: Box::new(e),
             }
         })?;
-    let snapshot_store: Arc<dyn SnapshotStore> =
-        Arc::new(RocksdbSnapshotStore::open(db, SNAP_CF).map_err(|e| {
-            StandaloneError::Storage {
-                path: cfg.raft_dir.clone(),
-                source: Box::new(e),
-            }
-        })?);
+    let snapshot_store: Arc<dyn SnapshotStore> = Arc::new(
+        RocksdbSnapshotStore::open(db.clone(), SNAP_CF).map_err(|e| StandaloneError::Storage {
+            path: cfg.raft_dir.clone(),
+            source: Box::new(e),
+        })?,
+    );
 
     // Seed the single, process-shared active-write-version cell from
     // fsync-durable evidence. NO meta key is read: durability of any
@@ -304,15 +338,17 @@ async fn build_openraft_inner(
                 source: Box::new(source),
             })?;
     }
-    let router = builder.add_service(peer_service);
     // One fail-fast signal for both of this node's transport servers (peer +
     // admin): an unexpected exit of either must take the whole node down
     // instead of leaving the consensus driver running unreachable.
     let fatal = FatalSignal::new();
-    let transport =
-        TransportHandle::spawn_supervised("raft peer server", fatal.clone(), move |shutdown| {
-            router.serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
-        });
+    let transport = TransportHandle::spawn_supervised_grpc(
+        "raft peer server",
+        fatal.clone(),
+        builder,
+        tonic::service::Routes::new(peer_service),
+        listener,
+    );
 
     // Bootstrap once (after the peer server is listening).
     if cfg.bootstrap
@@ -338,6 +374,10 @@ async fn build_openraft_inner(
 
     let raft_for_drain = raft.clone();
     let raft_for_admin = raft.clone();
+    let storage_shutdown = StorageShutdown {
+        raft: raft.clone(),
+        db,
+    };
     let my_id = cfg.id;
 
     // Wrap host in Arc so both the driver and the membership admin can hold
@@ -394,6 +434,7 @@ async fn build_openraft_inner(
 
     Ok(Standalone {
         driver: driver as Arc<dyn ConsensusDriver>,
+        storage_shutdown: Some(storage_shutdown),
         transport,
         drain: Some(Box::pin(async move {
             handoff::graceful_leader_handoff(&raft_for_drain, my_id).await

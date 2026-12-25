@@ -53,12 +53,20 @@ use openraft::storage::RaftStateMachine;
 use openraft::type_config::alias::{LogIdOf, SnapshotOf, VoteOf};
 use openraft_legacy::network_v1::AppendEntriesResponse;
 use tokio::sync::Mutex;
-use tonic::transport::{Channel, ClientTlsConfig};
+use tokio::time::{Instant, timeout, timeout_at};
+use tonic::transport::ClientTlsConfig;
 
 use tsoracle_driver_openraft::{NodeCapabilities, OpenraftPeer as Node, TypeConfig};
 use tsoracle_openraft_toolkit::{
     BASELINE_WRITE_VERSION, MAX_READABLE_VERSION, MIN_READABLE_VERSION,
 };
+
+mod peer_dial;
+mod peer_lookup;
+
+use peer_dial::{PeerClient, Pool, PooledDial};
+use peer_lookup::{Lookup, system_lookup};
+
 type NodeId = u64;
 
 pub mod proto {
@@ -68,7 +76,6 @@ pub mod proto {
 use proto::RaftMessage;
 use proto::SnapshotChunk;
 use proto::SnapshotHeader;
-use proto::raft_peer_service_client::RaftPeerServiceClient;
 use proto::raft_peer_service_server::{RaftPeerService, RaftPeerServiceServer};
 use proto::snapshot_chunk::Kind as ChunkKind;
 
@@ -145,11 +152,14 @@ pub const MAX_PEER_MESSAGE_BYTES: usize = SNAPSHOT_CHUNK_SIZE + 256 * 1024;
 /// link.
 const SNAPSHOT_STREAM_TIMEOUT: Duration = Duration::from_secs(60);
 
-// ---------------------------------------------------------------------------
-// Pool type + eviction helper.
-// ---------------------------------------------------------------------------
+/// Limit of one snapshot send, after the dial. The receiver takes at most
+/// [`SNAPSHOT_STREAM_TIMEOUT`] for the stream; the rest is its time to install.
+const SNAPSHOT_SEND_TIMEOUT: Duration =
+    SNAPSHOT_STREAM_TIMEOUT.saturating_add(Duration::from_secs(30));
 
-type Pool = Arc<Mutex<HashMap<(NodeId, String), RaftPeerServiceClient<Channel>>>>;
+/// Time that one snapshot call waits for a connection. The next call continues
+/// the dials.
+const SNAPSHOT_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A cheap, thread-safe reader of the node's current active write version.
 /// Read at each RPC (not cached) so a future activation flip takes effect on the
@@ -157,53 +167,48 @@ type Pool = Arc<Mutex<HashMap<(NodeId, String), RaftPeerServiceClient<Channel>>>
 /// `active_write_version()` accessor at the construction site (see `mod.rs`).
 pub type WriteVersionSource = Arc<dyn Fn() -> u8 + Send + Sync>;
 
-// Generic over the value type so the keying/eviction logic is unit-testable
-// without constructing a live RaftPeerServiceClient.
-async fn evict<V>(pool: &Arc<Mutex<HashMap<(NodeId, String), V>>>, target: NodeId, addr: &str) {
-    pool.lock().await.remove(&(target, addr.to_string()));
+fn timed_out(action: &str, limit: Duration) -> Unreachable<TypeConfig> {
+    Unreachable::new(&std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("{action} exceeded {limit:?} deadline"),
+    ))
 }
 
-/// Drive a unary peer RPC under the caller's `RPCOption` hard-TTL deadline,
-/// returning the decoded response body.
+/// Drive a unary peer RPC under a deadline, returning the decoded response body.
 ///
-/// Why this exists: openraft only enforces `RPCOption` itself for some call
-/// sites. `vote` and `transfer_leader` are wrapped in openraft's own
-/// `C::timeout` (see `raft_core::broadcast_*`), but the replication
-/// `append_entries` path is not — `stream_append_sequential` simply awaits
-/// `network.append_entries(req, option)` and relies on the *transport* to honor
-/// `option.hard_ttl()`. A transport that ignored the option left append on a
-/// silently black-holed connection (no RST — NAT/firewall drop) wedged until TCP
-/// keepalive eventually tripped (~2h by default), stalling replication to that
-/// follower. Applying the deadline here closes that gap and keeps all three
-/// unary RPCs uniformly bounded; for `vote`/`transfer_leader` it is harmless
-/// belt-and-suspenders that simply fires no earlier than openraft's own timeout.
+/// Why this exists: openraft leaves `RPCOption` to the transport. It keeps a
+/// heartbeat, a vote and a `transfer_leader` request in flight until the call
+/// returns, also after `option.hard_ttl()`, and the replication path awaits
+/// `append_entries` with no limit. A transport that ignored the option left
+/// append on a silently black-holed connection (no RST — NAT/firewall drop)
+/// wedged until TCP keepalive eventually tripped (~2h by default), and stopped
+/// the heartbeats and the replication to that follower.
 ///
-/// On any failure the pooled client for `(target, addr)` is evicted so the next
-/// attempt reconnects fresh. A deadline elapse is surfaced as `Unreachable`
-/// (openraft backs off before retrying) rather than `Network` (retry at once),
-/// which is the right posture for a connection we just gave up on. Generic over
-/// the pool value and response types so it is unit-testable without a live
-/// `RaftPeerServiceClient`, mirroring [`evict`].
-async fn unary_call<ClientHandle, Body>(
-    pool: &Arc<Mutex<HashMap<(NodeId, String), ClientHandle>>>,
-    target: NodeId,
-    addr: &str,
+/// A failed call evicts `entry`, the connection that it used, so the next
+/// attempt reconnects fresh. A deadline elapse does so only with
+/// `full_deadline`: a call that first waited for the dial had the connection
+/// for a part of its deadline, and that does not prove a dead connection. The
+/// elapse is surfaced as `Unreachable` (openraft backs off before retrying)
+/// rather than `Network` (retry at once), which is the right posture for a peer
+/// that did not answer. Generic over the response type so it is unit-testable
+/// without a live `RaftPeerServiceClient`.
+async fn unary_call<Body>(
+    entry: &PooledDial,
     deadline: Duration,
+    full_deadline: bool,
     call: impl Future<Output = Result<tonic::Response<Body>, tonic::Status>>,
 ) -> Result<Body, RPCError<TypeConfig>> {
-    match tokio::time::timeout(deadline, call).await {
+    match timeout(deadline, call).await {
         Ok(Ok(resp)) => Ok(resp.into_inner()),
         Ok(Err(status)) => {
-            evict(pool, target, addr).await;
+            entry.evict().await;
             Err(RPCError::Network(NetworkError::new(&status)))
         }
         Err(_elapsed) => {
-            evict(pool, target, addr).await;
-            let timed_out = std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("peer RPC exceeded {deadline:?} deadline"),
-            );
-            Err(RPCError::Unreachable(Unreachable::new(&timed_out)))
+            if full_deadline {
+                entry.evict().await;
+            }
+            Err(RPCError::Unreachable(timed_out("peer RPC", deadline)))
         }
     }
 }
@@ -215,6 +220,7 @@ async fn unary_call<ClientHandle, Body>(
 pub struct PeerFactory {
     pool: Pool,
     tls: Option<ClientTlsConfig>,
+    lookup: Lookup,
     active_write_version: WriteVersionSource,
 }
 
@@ -222,6 +228,7 @@ impl PeerFactory {
     pub fn new(tls: Option<ClientTlsConfig>, active_write_version: WriteVersionSource) -> Self {
         Self {
             pool: Arc::new(Mutex::new(HashMap::new())),
+            lookup: system_lookup(),
             tls,
             active_write_version,
         }
@@ -237,6 +244,7 @@ impl RaftNetworkFactory<TypeConfig> for PeerFactory {
             addr: node.addr.clone(),
             pool: self.pool.clone(),
             tls: self.tls.clone(),
+            lookup: self.lookup.clone(),
             active_write_version: self.active_write_version.clone(),
         }
     }
@@ -251,6 +259,7 @@ pub struct PeerNetwork {
     addr: String,
     pool: Pool,
     tls: Option<ClientTlsConfig>,
+    lookup: Lookup,
     active_write_version: WriteVersionSource,
 }
 
@@ -267,12 +276,14 @@ const CAPABILITY_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct PeerCapabilitySource {
     pool: Pool,
     tls: Option<ClientTlsConfig>,
+    lookup: Lookup,
 }
 
 impl PeerCapabilitySource {
     pub fn new(tls: Option<ClientTlsConfig>) -> Self {
         Self {
             pool: Arc::new(Mutex::new(HashMap::new())),
+            lookup: system_lookup(),
             tls,
         }
     }
@@ -294,6 +305,7 @@ impl tsoracle_driver_openraft::CapabilitySource for PeerCapabilitySource {
             addr: member.addr.clone(),
             pool: self.pool.clone(),
             tls: self.tls.clone(),
+            lookup: self.lookup.clone(),
             active_write_version: Arc::new(|| tsoracle_openraft_toolkit::BASELINE_WRITE_VERSION),
         };
         network
@@ -314,32 +326,30 @@ fn capabilities_response(active_write_version: u8) -> Vec<u8> {
 }
 
 impl PeerNetwork {
-    /// Return a cached (or freshly connected) tonic client to the target.
-    async fn client(&self) -> Result<RaftPeerServiceClient<Channel>, RPCError<TypeConfig>> {
-        let key = (self.target, self.addr.clone());
-        {
-            let pool = self.pool.lock().await;
-            if let Some(client) = pool.get(&key) {
-                return Ok(client.clone());
+    /// Run one unary RPC to the target, with the dial inside `deadline`.
+    async fn unary<Rpc>(
+        &self,
+        deadline: Duration,
+        rpc: impl FnOnce(PeerClient) -> Rpc,
+    ) -> Result<RaftMessage, RPCError<TypeConfig>>
+    where
+        Rpc: Future<Output = Result<tonic::Response<RaftMessage>, tonic::Status>>,
+    {
+        let ends_at = Instant::now() + deadline;
+        let (entry, client, remaining, full_deadline) = match self.connected().await {
+            Some((entry, client)) => (entry, client, deadline, true),
+            None => {
+                let (entry, client) =
+                    timeout_at(ends_at, self.client())
+                        .await
+                        .map_err(|_elapsed| {
+                            RPCError::Unreachable(timed_out("peer dial", deadline))
+                        })??;
+                let remaining = ends_at.saturating_duration_since(Instant::now());
+                (entry, client, remaining, false)
             }
-        }
-        let channel = match &self.tls {
-            Some(tls) => Channel::from_shared(format!("https://{}", self.addr))
-                .map_err(|err| RPCError::Unreachable(Unreachable::new(&err)))?
-                .tls_config(tls.clone())
-                .map_err(|err| RPCError::Unreachable(Unreachable::new(&err)))?
-                .connect()
-                .await
-                .map_err(|err| RPCError::Unreachable(Unreachable::new(&err)))?,
-            None => Channel::from_shared(format!("http://{}", self.addr))
-                .map_err(|err| RPCError::Unreachable(Unreachable::new(&err)))?
-                .connect()
-                .await
-                .map_err(|err| RPCError::Unreachable(Unreachable::new(&err)))?,
         };
-        let client = RaftPeerServiceClient::new(channel);
-        self.pool.lock().await.insert(key, client.clone());
-        Ok(client)
+        unary_call(&entry, remaining, full_deadline, rpc(client)).await
     }
 
     /// Query the target peer for its format-migration capabilities. Not part
@@ -356,18 +366,15 @@ impl PeerNetwork {
         &self,
         deadline: Duration,
     ) -> Result<NodeCapabilities, RPCError<TypeConfig>> {
-        let mut client = self.client().await?;
-        let reply = unary_call(
-            &self.pool,
-            self.target,
-            &self.addr,
-            deadline,
-            client.capabilities(RaftMessage {
-                payload: Vec::new(),
-                format_version: wire::stamp((self.active_write_version)()),
-            }),
-        )
-        .await?;
+        let message = RaftMessage {
+            payload: Vec::new(),
+            format_version: wire::stamp((self.active_write_version)()),
+        };
+        let reply = self
+            .unary(deadline, |mut client| async move {
+                client.capabilities(message).await
+            })
+            .await?;
         let capabilities: NodeCapabilities = postcard::from_bytes(&reply.payload)
             .map_err(|err| RPCError::Network(NetworkError::new(&err)))?;
         Ok(capabilities)
@@ -382,20 +389,17 @@ impl RaftNetworkV2<TypeConfig> for PeerNetwork {
         rpc: AppendEntriesRequest<TypeConfig>,
         option: RPCOption,
     ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
-        let mut c = self.client().await?;
         let payload =
             postcard::to_stdvec(&rpc).map_err(|err| RPCError::Network(NetworkError::new(&err)))?;
-        let reply = unary_call(
-            &self.pool,
-            self.target,
-            &self.addr,
-            option.hard_ttl(),
-            c.append_entries(RaftMessage {
-                payload,
-                format_version: wire::stamp((self.active_write_version)()),
-            }),
-        )
-        .await?;
+        let message = RaftMessage {
+            payload,
+            format_version: wire::stamp((self.active_write_version)()),
+        };
+        let reply = self
+            .unary(option.hard_ttl(), |mut client| async move {
+                client.append_entries(message).await
+            })
+            .await?;
         let _version = wire::readable_version(reply.format_version)
             .map_err(|err| RPCError::Network(NetworkError::new(&std::io::Error::other(err))))?;
         decode_append_reply(&reply.payload, &rpc)
@@ -411,20 +415,17 @@ impl RaftNetworkV2<TypeConfig> for PeerNetwork {
         req: TransferLeaderRequest<TypeConfig>,
         option: RPCOption,
     ) -> Result<TransferLeaderResponse<TypeConfig>, RPCError<TypeConfig>> {
-        let mut c = self.client().await?;
         let payload =
             postcard::to_stdvec(&req).map_err(|err| RPCError::Network(NetworkError::new(&err)))?;
-        let reply = unary_call(
-            &self.pool,
-            self.target,
-            &self.addr,
-            option.hard_ttl(),
-            c.transfer_leader(RaftMessage {
-                payload,
-                format_version: wire::stamp((self.active_write_version)()),
-            }),
-        )
-        .await?;
+        let message = RaftMessage {
+            payload,
+            format_version: wire::stamp((self.active_write_version)()),
+        };
+        let reply = self
+            .unary(option.hard_ttl(), |mut client| async move {
+                client.transfer_leader(message).await
+            })
+            .await?;
         let response = postcard::from_bytes(&reply.payload)
             .map_err(|err| RPCError::Network(NetworkError::new(&err)))?;
         Ok(response)
@@ -435,20 +436,17 @@ impl RaftNetworkV2<TypeConfig> for PeerNetwork {
         rpc: VoteRequest<TypeConfig>,
         option: RPCOption,
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
-        let mut c = self.client().await?;
         let payload =
             postcard::to_stdvec(&rpc).map_err(|err| RPCError::Network(NetworkError::new(&err)))?;
-        let reply = unary_call(
-            &self.pool,
-            self.target,
-            &self.addr,
-            option.hard_ttl(),
-            c.vote(RaftMessage {
-                payload,
-                format_version: wire::stamp((self.active_write_version)()),
-            }),
-        )
-        .await?;
+        let message = RaftMessage {
+            payload,
+            format_version: wire::stamp((self.active_write_version)()),
+        };
+        let reply = self
+            .unary(option.hard_ttl(), |mut client| async move {
+                client.vote(message).await
+            })
+            .await?;
         let _version = wire::readable_version(reply.format_version)
             .map_err(|err| RPCError::Network(NetworkError::new(&std::io::Error::other(err))))?;
         let body: VoteResponse<TypeConfig> = postcard::from_bytes(&reply.payload)
@@ -462,9 +460,14 @@ impl RaftNetworkV2<TypeConfig> for PeerNetwork {
     /// followed by `ceil(data.len() / SNAPSHOT_CHUNK_SIZE)` `data` chunks.
     /// An empty data buffer is permitted and results in zero `data` chunks.
     ///
-    /// Cancellation: if `cancel` resolves before the server responds, the
-    /// in-flight stream is dropped (closing the client side of the stream)
-    /// and we return `StreamingError::Closed`.
+    /// Limits: the dial gets [`SNAPSHOT_DIAL_TIMEOUT`] and the send gets
+    /// [`SNAPSHOT_SEND_TIMEOUT`]. The TTL in `_option` is not used: it is
+    /// openraft's `install_snapshot_timeout`, whose default of 200 ms is too
+    /// short for a snapshot of [`MAX_SNAPSHOT_BYTES`].
+    ///
+    /// Cancellation: if `cancel` resolves before the server responds, the dial
+    /// or the in-flight stream is dropped (closing the client side of the
+    /// stream) and we return `StreamingError::Closed`.
     async fn full_snapshot(
         &mut self,
         vote: VoteOf<TypeConfig>,
@@ -501,37 +504,37 @@ impl RaftNetworkV2<TypeConfig> for PeerNetwork {
 
         let outbound = futures::stream::iter(std::iter::once(header_chunk).chain(data_chunks));
 
-        let mut c = self.client().await.map_err(|e| match e {
-            RPCError::Network(n) => StreamingError::Network(n),
-            RPCError::Unreachable(u) => StreamingError::Unreachable(u),
-            RPCError::Timeout(t) => StreamingError::Timeout(t),
-            // RPCError::RemoteError is Infallible in the default type param
-        })?;
+        let send = async {
+            let (entry, mut client) = timeout(SNAPSHOT_DIAL_TIMEOUT, self.client())
+                .await
+                .map_err(|_elapsed| timed_out("peer dial", SNAPSHOT_DIAL_TIMEOUT))??;
+            match timeout(SNAPSHOT_SEND_TIMEOUT, client.snapshot(outbound)).await {
+                Ok(Ok(reply)) => Ok(reply.into_inner()),
+                Ok(Err(status)) => {
+                    entry.evict().await;
+                    Err(StreamingError::<TypeConfig>::Network(NetworkError::new(
+                        &status,
+                    )))
+                }
+                Err(_elapsed) => {
+                    entry.evict().await;
+                    Err(timed_out("snapshot send", SNAPSHOT_SEND_TIMEOUT).into())
+                }
+            }
+        };
 
-        // Drive the streaming RPC concurrently with the cancellation future.
-        // If `cancel` fires first, dropping the in-flight future closes the
-        // outbound stream and aborts on the server side.
-        tokio::select! {
-            result = c.snapshot(outbound) => {
-                let raw = match result {
-                    Ok(resp) => resp,
-                    Err(err) => {
-                        evict(&self.pool, self.target, &self.addr).await;
-                        return Err(StreamingError::Network(NetworkError::new(&err)));
-                    }
-                };
-                let inner = raw.into_inner();
-                let _version = wire::readable_version(inner.format_version).map_err(|err| {
-                    StreamingError::Network(NetworkError::new(&std::io::Error::other(err)))
-                })?;
-                let resp: SnapshotResponse<TypeConfig> = postcard::from_bytes(&inner.payload)
-                    .map_err(|err| StreamingError::Network(NetworkError::new(&err)))?;
-                Ok(resp)
-            }
-            closed = cancel => {
-                Err(StreamingError::Closed(closed))
-            }
-        }
+        // Drive the dial and the streaming RPC concurrently with the
+        // cancellation future. If `cancel` fires first, dropping the in-flight
+        // future closes the outbound stream and aborts on the server side.
+        let reply = tokio::select! {
+            result = send => result?,
+            closed = cancel => return Err(StreamingError::Closed(closed)),
+        };
+        let _version = wire::readable_version(reply.format_version).map_err(|err| {
+            StreamingError::Network(NetworkError::new(&std::io::Error::other(err)))
+        })?;
+        postcard::from_bytes(&reply.payload)
+            .map_err(|err| StreamingError::Network(NetworkError::new(&err)))
     }
 }
 
@@ -814,6 +817,9 @@ where
 }
 
 #[cfg(test)]
+mod dial_tests;
+
+#[cfg(test)]
 mod tls_tests {
     use super::*;
     use crate::config::PeerTlsConfig;
@@ -822,7 +828,7 @@ mod tls_tests {
     use tonic::transport::{Certificate, ClientTlsConfig, Identity};
 
     // --- cert helpers (rcgen 0.13) ---
-    struct Certs {
+    pub(super) struct Certs {
         ca_pem: String,
         node_cert: String,
         node_key: String,
@@ -830,7 +836,7 @@ mod tls_tests {
         other_leaf_key: String,
     }
 
-    fn mint() -> Certs {
+    pub(super) fn mint() -> Certs {
         use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
         let mk_ca = |name: &str| {
             let key = KeyPair::generate().unwrap();
@@ -859,7 +865,10 @@ mod tls_tests {
         }
     }
 
-    fn node_material(c: &Certs, dir: &std::path::Path) -> crate::peer_tls::PeerTlsMaterial {
+    pub(super) fn node_material(
+        c: &Certs,
+        dir: &std::path::Path,
+    ) -> crate::peer_tls::PeerTlsMaterial {
         let cert = dir.join("n.crt");
         let key = dir.join("n.key");
         let ca = dir.join("ca.crt");
@@ -930,6 +939,7 @@ mod tls_tests {
             target: 2,
             addr: addr.to_string(),
             pool: Arc::new(Mutex::new(HashMap::new())),
+            lookup: system_lookup(),
             tls,
             active_write_version: Arc::new(|| tsoracle_openraft_toolkit::BASELINE_WRITE_VERSION),
         }
@@ -943,7 +953,7 @@ mod tls_tests {
     async fn probe(net: PeerNetwork) -> tonic::Code {
         match net.client().await {
             Err(_) => tonic::Code::Unavailable,
-            Ok(mut c) => {
+            Ok((_, mut c)) => {
                 match c
                     .append_entries(tonic::Request::new(proto::RaftMessage {
                         payload: Vec::new(),
@@ -1026,39 +1036,55 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    use futures::FutureExt;
     use openraft::Vote;
     use openraft::type_config::alias::SnapshotMetaOf;
     use tokio::sync::Mutex;
 
+    use super::peer_dial::{PeerDial, PeerDials};
     use super::*;
 
-    #[tokio::test]
-    async fn pool_key_distinguishes_addr_changes() {
-        // Same NodeId, different addr, must not collide in the pool.
-        let mut map: HashMap<(u64, String), u8> = HashMap::new();
-        map.insert((1, "old:1".to_string()), 0);
-        assert!(!map.contains_key(&(1, "new:1".to_string())));
-        assert!(map.contains_key(&(1, "old:1".to_string())));
+    /// A dial that never ends. The tests use it only for its identity.
+    fn new_dial() -> PeerDial {
+        futures::future::pending().boxed().shared()
+    }
+
+    async fn insert(pool: &Pool, target: NodeId, addr: &str) -> PooledDial {
+        let entry = PooledDial {
+            pool: pool.clone(),
+            key: (target, addr.to_string()),
+            dial: new_dial(),
+        };
+        let mut guard = pool.lock().await;
+        let peer = guard
+            .entry(entry.key.clone())
+            .or_insert_with(|| PeerDials::new(target));
+        peer.add(entry.dial.clone());
+        drop(guard);
+        entry
     }
 
     #[tokio::test]
     async fn evict_removes_only_the_targeted_entry() {
-        let pool: Arc<Mutex<HashMap<(u64, String), u8>>> = Arc::new(Mutex::new(HashMap::new()));
-        {
-            let mut guard = pool.lock().await;
-            guard.insert((1, "a:1".to_string()), 0);
-            guard.insert((2, "b:2".to_string()), 0);
-        }
-        evict(&pool, 1, "a:1").await;
+        let pool = Pool::default();
+        let first = insert(&pool, 1, "a:1").await;
+        let second = insert(&pool, 2, "b:2").await;
+        first.evict().await;
         let guard = pool.lock().await;
-        assert!(!guard.contains_key(&(1, "a:1".to_string())));
-        assert!(guard.contains_key(&(2, "b:2".to_string())));
+        assert!(!guard.contains_key(&first.key));
+        assert!(guard.contains_key(&second.key));
     }
 
-    fn seeded_pool() -> Arc<Mutex<HashMap<(u64, String), u8>>> {
-        let pool = Arc::new(Mutex::new(HashMap::new()));
-        pool.try_lock().unwrap().insert((1, "a:1".to_string()), 0);
-        pool
+    #[tokio::test]
+    async fn evict_keeps_a_newer_dial_of_the_same_peer() {
+        let pool = Pool::default();
+        let old = insert(&pool, 1, "a:1").await;
+        let new = insert(&pool, 1, "a:1").await;
+        old.evict().await;
+        assert!(!pool.lock().await[&new.key].holds(&old.dial));
+        assert!(pool.lock().await[&new.key].holds(&new.dial));
+        new.evict().await;
+        assert!(pool.lock().await.is_empty());
     }
 
     // A call that never resolves must be cut at the hard-TTL deadline and
@@ -1068,38 +1094,88 @@ mod tests {
     // complete the call.
     #[tokio::test]
     async fn unary_call_deadline_elapse_evicts_and_reports_unreachable() {
-        let pool = seeded_pool();
+        let pool = Pool::default();
+        let entry = insert(&pool, 1, "a:1").await;
         let never = std::future::pending::<Result<tonic::Response<u8>, tonic::Status>>();
-        let err = unary_call(&pool, 1, "a:1", Duration::from_millis(10), never)
+        let err = unary_call(&entry, Duration::from_millis(10), true, never)
             .await
             .expect_err("a never-resolving call must hit the deadline");
         assert!(matches!(err, RPCError::Unreachable(_)));
-        assert!(!pool.lock().await.contains_key(&(1, "a:1".to_string())));
+        assert!(!pool.lock().await.contains_key(&entry.key));
     }
 
     // A transport error inside the deadline propagates as `Network` (retry at
     // once) and also evicts the client.
     #[tokio::test]
     async fn unary_call_transport_error_evicts_and_reports_network() {
-        let pool = seeded_pool();
+        let pool = Pool::default();
+        let entry = insert(&pool, 1, "a:1").await;
         let failed = async { Err::<tonic::Response<u8>, _>(tonic::Status::unavailable("down")) };
-        let err = unary_call(&pool, 1, "a:1", Duration::from_secs(5), failed)
+        let err = unary_call(&entry, Duration::from_secs(5), true, failed)
             .await
             .expect_err("a transport error must propagate");
         assert!(matches!(err, RPCError::Network(_)));
-        assert!(!pool.lock().await.contains_key(&(1, "a:1".to_string())));
+        assert!(!pool.lock().await.contains_key(&entry.key));
     }
 
     // A successful call returns the decoded body and must NOT evict the client.
     #[tokio::test]
     async fn unary_call_success_returns_body_and_keeps_client() {
-        let pool = seeded_pool();
+        let pool = Pool::default();
+        let entry = insert(&pool, 1, "a:1").await;
         let ok = async { Ok(tonic::Response::new(42u8)) };
-        let body = unary_call(&pool, 1, "a:1", Duration::from_secs(5), ok)
+        let body = unary_call(&entry, Duration::from_secs(5), true, ok)
             .await
             .expect("a successful call returns its body");
         assert_eq!(body, 42);
-        assert!(pool.lock().await.contains_key(&(1, "a:1".to_string())));
+        assert!(pool.lock().await.contains_key(&entry.key));
+    }
+
+    /// A call to an address that answers no SYN must end at the deadline of the
+    /// call, and not when the kernel gives up the connect. A listener with a full
+    /// accept queue drops each further SYN, so the test needs no route to an
+    /// unused address.
+    #[tokio::test]
+    async fn a_call_to_an_address_that_does_not_answer_ends_at_its_deadline() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let _listener = socket.listen(0).unwrap();
+        let mut held = Vec::new();
+        while let Ok(stream) = timeout(
+            Duration::from_millis(500),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        {
+            held.push(stream.unwrap());
+        }
+
+        let mut network = PeerNetwork {
+            target: 1,
+            addr: addr.to_string(),
+            pool: Arc::new(Mutex::new(HashMap::new())),
+            lookup: system_lookup(),
+            tls: None,
+            active_write_version: Arc::new(|| BASELINE_WRITE_VERSION),
+        };
+        let heartbeat = AppendEntriesRequest {
+            vote: openraft::Vote::new_committed(2, 3),
+            prev_log_id: None,
+            leader_commit: None,
+            entries: vec![],
+        };
+        let option = RPCOption::new(Duration::from_millis(250));
+        let result = timeout(
+            Duration::from_secs(5),
+            RaftNetworkV2::append_entries(&mut network, heartbeat, option),
+        )
+        .await
+        .expect("the call must end at its deadline of 250 ms");
+        assert!(
+            matches!(result, Err(RPCError::Unreachable(_))),
+            "{result:?}"
+        );
     }
 
     fn header_chunk() -> SnapshotChunk {
@@ -1331,6 +1407,7 @@ mod tests {
             target: 1,
             addr: addr.to_string(),
             pool: Arc::new(Mutex::new(HashMap::new())),
+            lookup: system_lookup(),
             tls: None,
             active_write_version: version_source,
         };

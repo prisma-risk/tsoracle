@@ -135,7 +135,7 @@ It uses unary RPCs plus a client-streaming snapshot RPC (`SnapshotChunk` body af
 
 Peer mTLS is `PeerTlsConfig { cert, key, ca }` on the per-driver config struct (`crates/tsoracle-standalone/src/config.rs:67-71`). Admin mTLS is `AdminTlsConfig` (line 87) and lives on `OpenraftConfig` only (line 110). The Helm chart fails openraft HA renders without `tls.enabled=true` unless `tls.allowInsecurePeer=true` is explicitly set ([#452](https://github.com/prisma-risk/tsoracle/pull/452)).
 
-Per-RPC deadline handling on the openraft peer transport ([#443](https://github.com/prisma-risk/tsoracle/pull/443)): the shared `unary_call` helper applies `timeout(option.hard_ttl(), …)` and evicts the cached channel on transport-error or deadline. Important detail: openraft's `append_entries` does *not* self-wrap in `C::timeout` (only `vote` and `transfer_leader` do), so a transport that ignores `RPCOption` silently black-holes replication until TCP keepalive notices.
+Per-RPC deadline handling on the openraft peer transport ([#443](https://github.com/prisma-risk/tsoracle/pull/443)): the shared `unary_call` helper applies `timeout(option.hard_ttl(), …)` and evicts the connection that the call used, on a transport error or at its deadline. Important detail: openraft gives the transport this limit, but it does not stop the call. A heartbeat, a `vote` and a `transfer_leader` stay in flight past `hard_ttl`, and the replication waits for `append_entries` with no limit. A transport that ignores `RPCOption` thus silently black-holes replication until TCP keepalive notices.
 
 #### Peer addressing
 

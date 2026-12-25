@@ -27,6 +27,7 @@
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use futures::FutureExt;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
@@ -243,12 +244,22 @@ async fn graceful_stop_over_tcp_ends_each_waiting_request() {
     let mut requests = JoinSet::new();
     for _ in 0..REQUESTS_PER_ROUND {
         let mut client = client.clone();
-        requests.spawn(async move { client.get_ts(one_timestamp()).await });
+        let mut request = async move { client.get_ts(one_timestamp()).await }.boxed();
+        // The first poll puts the request in the queue of the connection.
+        assert!((&mut request).now_or_never().is_none());
+        requests.spawn(request);
     }
     wait_for("a confirmation that runs", || {
         (controls.counts().started > started).then_some(())
     })
     .await;
+    // A request that the server does not have when it stops gets the end of the connection and not
+    // an answer. The connection keeps the order of the requests, so the answer to this last one,
+    // which needs no confirmation, shows that the server has each request before it.
+    let last = client
+        .get_ts(tsoracle_proto::v1::GetTsRequest { count: 0 })
+        .await;
+    assert_eq!(last.unwrap_err().code(), Code::InvalidArgument);
     stop.send(()).unwrap();
 
     let ended = tokio::time::timeout(Duration::from_secs(30), async {

@@ -34,6 +34,11 @@ use tsoracle_driver_file::FileDriver;
 mod support;
 use support::{populate, snapshot};
 
+/// Each test holds this while it runs. A process that a different test starts has a copy of each
+/// open file of this one until its `exec`, and the lock of a state directory lives as long as the
+/// last copy. Tests that run together could thus see a lock that its driver already released.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn command(dir: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_tsoracle"));
     command
@@ -45,6 +50,7 @@ fn command(dir: &Path) -> Command {
 
 #[tokio::test]
 async fn exports_json_without_mutating_state_and_refuses_native_owner() {
+    let _turn = ONE_AT_A_TIME.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let driver = FileDriver::open_or_init(dir.path()).unwrap();
     populate(driver.as_ref()).await;
@@ -84,6 +90,7 @@ async fn exports_json_without_mutating_state_and_refuses_native_owner() {
 
 #[test]
 fn missing_directory_produces_no_receipt_or_files() {
+    let _turn = ONE_AT_A_TIME.blocking_lock();
     let parent = tempfile::tempdir().unwrap();
     let missing = parent.path().join("missing");
     let output = command(&missing).output().unwrap();
@@ -94,6 +101,7 @@ fn missing_directory_produces_no_receipt_or_files() {
 
 #[tokio::test]
 async fn incomplete_and_corrupt_state_produce_no_receipt_or_mutation() {
+    let _turn = ONE_AT_A_TIME.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let driver = FileDriver::open_or_init(dir.path()).unwrap();
     driver.persist_high_water(500, Epoch::ZERO).await.unwrap();
@@ -117,6 +125,7 @@ async fn incomplete_and_corrupt_state_produce_no_receipt_or_mutation() {
 
 #[tokio::test]
 async fn timestamp_only_and_seeded_exports_record_absent_files() {
+    let _turn = ONE_AT_A_TIME.lock().await;
     for seeded in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         if seeded {
@@ -153,6 +162,7 @@ async fn timestamp_only_and_seeded_exports_record_absent_files() {
 
 #[test]
 fn export_help_explains_json_and_compact_output() {
+    let _turn = ONE_AT_A_TIME.blocking_lock();
     let output = Command::new(env!("CARGO_BIN_EXE_tsoracle"))
         .args(["export", "file", "--help"])
         .output()

@@ -29,6 +29,7 @@
 #               `<this dir>/driver` (plaintext driver Jobs). TLS cell points
 #               at `<this dir>/driver/tls` (Jobs that mount the TLS Secret and
 #               dial `https://...`).
+#   SERVER_LOG_DIR — Folder for the logs of the server pods. Unset: no logs.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -38,6 +39,13 @@ JOB_DIR="${JOB_DIR:-$here/driver}"
 
 # shellcheck source=./_assertions_lib.sh
 source "$here/_assertions_lib.sh"
+
+# Keep the server logs of the whole run, also of a pod that a step deletes.
+if [ -n "${SERVER_LOG_DIR:-}" ]; then
+    follow_server_logs "$RELEASE" "$SERVER_LOG_DIR" &
+    follower=$!
+    trap 'kill "$follower" 2>/dev/null || true' EXIT
+fi
 
 # Query `tsoracle admin members` via the loopback admin port inside a tsoracle
 # pod and print the pod name of the current leader (e.g. "tsoracle-1"). Retries

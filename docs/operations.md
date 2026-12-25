@@ -106,6 +106,20 @@ The consensus driver owns the mapping from consensus leader identity to tsoracle
 
 **Sharded TSO domains:** for systems wanting separate monotonic sequences per keyspace, run one tsoracle cluster per shard. The library has no opinion on sharding.
 
+## OpenRaft peer name resolution
+
+Peer RPCs, including election votes, keep their own deadlines while a name lookup runs. A dial that times out can leave a successful lookup for the next dial. That answer can be used once within 5 seconds of completion. A failed connection can then resolve the name again.
+
+Each peer address and transport pool can start up to 24 concurrent lookups at the normal dial rate. While at least 24 still run, the pool starts at most one more every 5 seconds, up to 40. When all 40 places are in use, a new lookup waits for a place to free up. The process logs one warning per peer address and pool until the number running drops below 24. The warning has fields `peer` and `lookups`.
+
+```text
+name lookups of a raft peer hang; a new one waits until an old one ends
+```
+
+With the default glibc resolver settings, a `SERVFAIL` reply from a server between two silent servers can make lookups take 88 seconds with three search domains or 110 seconds with four. A truncated reply followed by a stalled TCP retry can leave a lookup blocked indefinitely. If all 40 lookups stay blocked, the peer can remain unreachable after DNS recovers. If the peer does not come back within 2 minutes after DNS recovers, restart the process that logged the warning. Start with a process that is not the leader.
+
+On shutdown, the peer, admin, and client gRPC servers close silent connections at once. Active calls get 5 seconds to end. Each server then closes its remaining connections and cancels their requests. After that, the node waits up to 3 seconds for its database to close and logs a warning if something still holds it.
+
 ## Client retry behavior
 
 The client gives `FAILED_PRECONDITION` special handling: it parses the `tsoracle-leader-hint-bin` trailer (see [The leader-hint trailer](key-subsystems.md#the-leader-hint-trailer)) and moves the hinted leader to the front of the current retry worklist. Other gRPC errors, including `UNAVAILABLE` and `INTERNAL`, are recorded and the client continues through the configured endpoints. When a server reports that no leader serves yet, the client waits with a growing backoff and asks the endpoints again until `RetryPolicy::overall_deadline`; else it asks each endpoint once for that call. Configure `endpoints` with all known servers so cold-start works even when the cached leader is unreachable. Under `ClientBuilder::tls_config`, explicit `http://` leader-hint endpoints are dropped to prevent a contacted peer from downgrading the transport — emit hints with bare-host `host:port` (which the client rewrites to `https://` under TLS) or explicit `https://` only.

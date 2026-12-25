@@ -9,7 +9,7 @@ Reach for it when you want the CLI's driver bootstrap — feature-gated file/ope
 ## What's in the box
 
 - `build(DriverConfig) -> Standalone` — open storage, construct the selected driver, and bind + spawn its peer transport before returning, so a bind failure is a startup error rather than a background log line.
-- `Standalone` — the running node: the `Arc<dyn ConsensusDriver>` to hand to `tsoracle_server::Server`, plus `take_drain()` (driver-specific pre-shutdown action, e.g. openraft leadership handoff) and `shutdown()` for the peer transport.
+- `Standalone` — the running node: the `Arc<dyn ConsensusDriver>` to hand to `tsoracle_server::Server`, plus `take_drain()` (driver-specific pre-shutdown action, e.g. openraft leadership handoff) and `shutdown()`, which stops the peer and admin transports and the consensus core and closes the storage. Drop every `driver` clone and leadership stream before `shutdown()`: a kept handle does not work after it, and can keep the storage open.
 - `DriverConfig` + `FileConfig` / `OpenraftConfig` — the per-driver configuration types, with `MemberAddr`, `PeerTlsConfig`, `RaftTuning`, and `parse_peer_map` for parsing CLI-style peer lists.
 - `StandaloneError` — startup failures (bad config, bind failure, storage open).
 

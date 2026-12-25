@@ -136,3 +136,33 @@ wait_pod_image_and_ready() {
         elapsed=$((elapsed + 3))
     done
 }
+
+# Append the log of every container that the pods of a release run to
+# DIR/<pod>.log until the caller stops the background job. The kubelet
+# removes the log of a pod together with the pod, so `kubectl logs` after a
+# force delete shows only the replacement. A stream that is open at the
+# delete continues until the container ends. The timestamps let a reader put
+# the logs of all pods and of the driver Job on one timeline. A stream that
+# is open when the caller exits ends with its pod.
+#
+# Args: RELEASE DIR
+follow_server_logs() {
+    local release="$1" dir="$2" pod uid restarts stream
+    mkdir -p "$dir"
+    while true; do
+        while read -r pod uid restarts; do
+            # One stream per container: `mkdir` is the lock. A log that ended
+            # keeps it, so a container that waits for its restart does not add
+            # the same log again. A container that has no log yet frees it, and
+            # the next pass tries again.
+            stream="$dir/.$uid-$restarts"
+            if mkdir "$stream" 2>/dev/null; then
+                {
+                    echo "--- stream opened $(date -u +%FT%TZ)"
+                    kubectl logs --follow --timestamps "$pod" -c tsoracle || rmdir "$stream"
+                } >> "$dir/$pod.log" 2>&1 < /dev/null &
+            fi
+        done < <(kubectl get pods -l "app.kubernetes.io/instance=$release" -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.uid} {.status.containerStatuses[0].restartCount}{"\n"}{end}' 2>/dev/null)
+        sleep 1
+    done
+}

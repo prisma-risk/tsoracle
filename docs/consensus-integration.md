@@ -104,6 +104,8 @@ Two further methods back the `GetSeq` RPC. They are **optional**: both default t
 
 The contract mirrors `persist_high_water` with one critical difference: it is **non-idempotent by construction**. `persist_high_water` is a monotonic `max`, so replaying it is harmless; `advance_dense` is a `fetch_add`, so replaying it spends a *second* block. A driver must therefore commit each advance exactly once and must **not** auto-retry a submission whose outcome is unknown — the ambiguity is propagated up to the client as `SeqUncertain` rather than resolved by re-submitting. Keep each key's counter independent, never let it regress, and never reuse an ordinal across leader transitions or restarts.
 
+`NotLeader` and `Fenced` from `advance_dense` (and `advance_dense_batch`) mean **nothing was appended**. The server answers both with a leader redirect and the client sends the advance again, so a driver may return them only for a refusal before the append. An advance that was appended and then has an unknown outcome is a `PermanentDriver` error.
+
 Per-driver recipes:
 
 - **openraft:** submit an `AdvanceDense { key, count, epoch }` entry through `Raft::client_write()`; the state-machine apply reads `start = counter[key]`, sets `counter[key] += count`, and returns `start`, keyed per `key`. Shipped in [#585](https://github.com/prisma-risk/tsoracle/pull/585).

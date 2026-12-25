@@ -3053,6 +3053,7 @@ version = "3.3.1"
 dependencies = [
  "async-trait",
  "futures",
+ "http-body",
  "metrics",
  "metrics-util 0.19.1",
  "nix",
@@ -3096,6 +3097,7 @@ version = "2.0.0"
 dependencies = [
  "async-trait",
  "futures",
+ "hyper-util",
  "openraft",
  "openraft-legacy",
  "postcard",
@@ -3111,6 +3113,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tracing",
+ "tracing-subscriber",
  "tsoracle-consensus",
  "tsoracle-core",
  "tsoracle-driver-file",

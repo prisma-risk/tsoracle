@@ -16,6 +16,7 @@ openraft = [
     "dep:tsoracle-driver-openraft", "dep:tsoracle-openraft-toolkit",
     "dep:openraft", "dep:openraft-legacy", "dep:rocksdb", "dep:tonic", "dep:tonic-prost",
     "dep:prost", "dep:postcard", "dep:tokio-stream", "dep:futures",
+    "dep:hyper-util",
     "tonic/tls-aws-lc",
 ]
 metrics  = [
@@ -48,6 +49,9 @@ openraft-legacy = { workspace = true, optional = true }
 tokio-stream = { workspace = true, optional = true, features = ["net"] }
 async-trait  = { workspace = true }
 futures      = { workspace = true, optional = true }
+# The connector of the peer transport: `tonic` limits TCP and TLS together only for a connector
+# that its caller gives. `tonic` already uses this crate with these features.
+hyper-util   = { version = "0.1", features = ["client-legacy", "tokio"], optional = true }
 
 # openraft peer and admin transport
 rocksdb     = { workspace = true, optional = true }
@@ -63,7 +67,8 @@ tonic-prost-build = { workspace = true }
 rcgen    = { workspace = true }
 serde    = { workspace = true }
 tempfile = { workspace = true }
-tokio    = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio    = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "test-util", "time"] }
+tracing-subscriber = { workspace = true }
 
 # Without `required-features`, `cargo test -p tsoracle-standalone` (developer
 # default, no `--features test-support`) silently compiles these test files to
