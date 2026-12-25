@@ -22,12 +22,14 @@
 //
 //! Tests of the stop of a node whose peer server still has connections: one of a dial that no call
 //! waits for any more, one of a client that sends nothing, and one with a call that is not complete.
+//! One more test stops a node whose storage the caller still holds.
 //!
 //! The clock is stopped, as in the parent module, so the limit of the stop takes no real time and a
 //! slow machine cannot reach it. Real time passes only while a test waits for the sockets.
 
 use std::path::Path;
 
+use openraft::async_runtime::watch::WatchReceiver;
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -43,6 +45,9 @@ use crate::drivers::openraft::open_rocksdb;
 
 /// Time that the stop gives to the open connections. `docs/operations.md` promises it.
 const STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// Time that the stop then waits for the storage. `docs/operations.md` promises it too.
+const STORAGE_GRACE: Duration = Duration::from_secs(3);
 
 // ---------------------------------------------------------------------------
 // The node.
@@ -150,9 +155,14 @@ fn read_warnings() -> Warnings {
 impl Warnings {
     /// The lines about the peer server. The log of openraft is not part of them.
     fn of_the_peer_server(&self) -> Vec<String> {
+        self.with("raft peer server")
+    }
+
+    /// The lines that contain `text`.
+    fn with(&self, text: &str) -> Vec<String> {
         let log = String::from_utf8(self.log.0.lock().unwrap().clone()).unwrap();
         log.lines()
-            .filter(|line| line.contains("raft peer server"))
+            .filter(|line| line.contains(text))
             .map(str::to_string)
             .collect()
     }
@@ -266,6 +276,39 @@ async fn the_limit_of_the_stop_closes_a_partial_preface_and_frees_the_storage() 
     without_time(client.read_to_end(&mut Vec::new()))
         .await
         .unwrap();
+    assert_eq!(fatal.check(), None);
+}
+
+// ---------------------------------------------------------------------------
+// A caller that keeps the storage.
+// ---------------------------------------------------------------------------
+
+/// A leadership stream that the caller keeps and does not poll owns the storage. The stop waits for
+/// it until its limit, logs that one time and returns. The storage closes with the stream.
+#[tokio::test]
+async fn a_leadership_stream_that_nobody_polls_holds_the_stop_until_its_limit() {
+    let (node, _addr, data) = node().await;
+    let fatal = node.fatal_signal();
+    let stream = node.driver.leadership_events();
+    let raft = node.storage_shutdown.as_ref().unwrap().raft.metrics();
+    let _clock = stop_clock();
+    let warnings = read_warnings();
+
+    // The clock waits for the end of the raft core, so all the simulated time is the wait for the
+    // storage.
+    let raft_has_stopped = || raft.borrow_watched().running_state.is_err();
+    let ((), took) = run_clock(node.shutdown(), STEP, raft_has_stopped).await;
+    assert_limit(took, STORAGE_GRACE);
+    let warnings = warnings.with("database");
+    assert!(
+        matches!(&warnings[..], [line] if line.contains("WARN") && line.contains("stream")),
+        "{warnings:?}"
+    );
+    let refused = open_rocksdb(data.path()).expect_err("the stream keeps the database open");
+    assert!(format!("{refused:?}").contains("LOCK"), "{refused:?}");
+
+    drop(stream);
+    wait_for_the_storage(data.path()).await;
     assert_eq!(fatal.check(), None);
 }
 

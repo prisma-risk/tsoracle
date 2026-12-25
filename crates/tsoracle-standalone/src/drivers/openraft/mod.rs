@@ -28,6 +28,7 @@ pub(crate) mod network;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use openraft::error::RaftError;
 use openraft::{Config, Raft};
@@ -52,6 +53,9 @@ const META_CF: &str = "raft_meta";
 const SNAP_CF: &str = "raft_snapshot";
 const MAX_CONCURRENT_STREAMS: u32 = 256;
 const MAX_FRAME_SIZE: u32 = 64 * 1024;
+/// Limit of the wait for the last database owner at the end of a stop. A vote in flight to a peer
+/// that hangs keeps an owner for about one second.
+const STORAGE_RELEASE_LIMIT: Duration = Duration::from_secs(3);
 
 pub(crate) struct StorageShutdown {
     raft: Raft<TypeConfig, HighWaterStateMachine>,
@@ -67,9 +71,19 @@ impl StorageShutdown {
         drop(raft);
         if storage_owned_by_node {
             // Raft joins its core but the storage workers can finish later. Keep the final
-            // reference so dropping it here closes RocksDB before returning.
-            while Arc::strong_count(&db) > 1 {
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            // reference so dropping it here closes RocksDB before returning. A caller can also
+            // own the database through a leadership stream, so this wait needs a limit.
+            let released = tokio::time::timeout(STORAGE_RELEASE_LIMIT, async {
+                while Arc::strong_count(&db) > 1 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await;
+            if released.is_err() {
+                tracing::warn!(
+                    limit = ?STORAGE_RELEASE_LIMIT,
+                    "the stopped node leaves its database open; a caller still holds a handle or a leadership stream",
+                );
             }
         }
     }

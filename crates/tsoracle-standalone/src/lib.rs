@@ -115,8 +115,13 @@ impl Standalone {
         self.drain.take()
     }
 
-    /// Stop the peer and admin transports and release storage owned by the node.
-    /// Clones of the public driver or admin handles can keep storage open.
+    /// Stop the peer and admin transports and the consensus core, and release storage owned by the
+    /// node. A driver handle that the caller keeps does not work after this call.
+    ///
+    /// Clones of the public driver or admin handles, and a stream from
+    /// [`ConsensusDriver::leadership_events`], can keep storage open. The openraft driver waits up
+    /// to 3 seconds for a stream to end, logs a warning when that limit expires, and returns.
+    /// Storage then closes when the last owner drops it.
     pub async fn shutdown(mut self) {
         tokio::join!(self.admin_transport.shutdown(), self.transport.shutdown());
         #[cfg(feature = "openraft")]

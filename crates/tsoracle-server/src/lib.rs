@@ -42,6 +42,8 @@ mod serving_core;
 mod signal;
 
 pub mod docs;
+// `tsoracle-standalone` uses this module across a published crate boundary. Change its signatures
+// only together with a breaking release, or an older standalone crate stops compiling.
 #[doc(hidden)]
 pub mod server_shutdown;
 
