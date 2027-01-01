@@ -2879,7 +2879,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tsoracle"
-version = "3.0.0"
+version = "4.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2907,7 +2907,7 @@ dependencies = [
 
 [[package]]
 name = "tsoracle-client"
-version = "1.3.6"
+version = "1.3.7"
 dependencies = [
  "futures",
  "http",
@@ -2940,7 +2940,7 @@ dependencies = [
 
 [[package]]
 name = "tsoracle-consensus"
-version = "2.3.1"
+version = "2.4.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -2952,7 +2952,7 @@ dependencies = [
 
 [[package]]
 name = "tsoracle-core"
-version = "2.3.1"
+version = "2.4.0"
 dependencies = [
  "husky-rs",
  "postcard",
@@ -2964,7 +2964,7 @@ dependencies = [
 
 [[package]]
 name = "tsoracle-driver-file"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "async-trait",
  "crc32c",
@@ -2985,7 +2985,7 @@ dependencies = [
 
 [[package]]
 name = "tsoracle-driver-openraft"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3038,7 +3038,7 @@ dependencies = [
 
 [[package]]
 name = "tsoracle-proto"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "prost",
  "serde",
@@ -3049,7 +3049,7 @@ dependencies = [
 
 [[package]]
 name = "tsoracle-server"
-version = "3.3.1"
+version = "4.0.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -3093,7 +3093,7 @@ dependencies = [
 
 [[package]]
 name = "tsoracle-standalone"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "futures",

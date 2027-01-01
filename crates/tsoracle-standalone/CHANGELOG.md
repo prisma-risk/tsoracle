@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0](https://github.com/prisma-risk/tsoracle/compare/tsoracle-standalone-v2.0.0...tsoracle-standalone-v3.0.0) - 2027-01-01
+
+### Fixed
+
+- *(server)* disable Nagle on timestamp and peer connections ([#788](https://github.com/prisma-risk/tsoracle/pull/788))
+- [**breaking**] end each openraft peer call and each server stop at a limit ([#782](https://github.com/prisma-risk/tsoracle/pull/782))
+
 ## [2.0.0](https://github.com/prisma-risk/tsoracle/compare/tsoracle-standalone-v1.5.2...tsoracle-standalone-v2.0.0) - 2026-12-23
 
 ### Removed

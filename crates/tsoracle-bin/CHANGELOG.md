@@ -4,6 +4,16 @@ All notable changes to this crate are documented in this file. The format is bas
 
 ## [Unreleased]
 
+## [4.0.0](https://github.com/prisma-risk/tsoracle/compare/tsoracle-v3.0.0...tsoracle-v4.0.0) - 2027-01-01
+
+### Added
+
+- *(server)* limit timestamp lead over the leader clock ([#787](https://github.com/prisma-risk/tsoracle/pull/787))
+
+### Fixed
+
+- [**breaking**] end each openraft peer call and each server stop at a limit ([#782](https://github.com/prisma-risk/tsoracle/pull/782))
+
 ## [3.0.0](https://github.com/prisma-risk/tsoracle/compare/tsoracle-v2.4.0...tsoracle-v3.0.0) - 2026-12-23
 
 Version 2.4.1 was not published.

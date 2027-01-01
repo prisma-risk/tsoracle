@@ -4,6 +4,20 @@ All notable changes to this crate are documented in this file. The format is bas
 
 ## [Unreleased]
 
+## [3.1.0](https://github.com/prisma-risk/tsoracle/compare/tsoracle-driver-openraft-v3.0.0...tsoracle-driver-openraft-v3.1.0) - 2027-01-01
+
+### Added
+
+- *(server)* answer only after a quorum confirms the leadership ([#781](https://github.com/prisma-risk/tsoracle/pull/781))
+
+### Fixed
+
+- *(client)* wait for the next leader during an election ([#777](https://github.com/prisma-risk/tsoracle/pull/777))
+
+### Other
+
+- describe the driver rules without the paxos driver ([#775](https://github.com/prisma-risk/tsoracle/pull/775))
+
 ## [3.0.0](https://github.com/prisma-risk/tsoracle/compare/tsoracle-driver-openraft-v2.4.1...tsoracle-driver-openraft-v3.0.0) - 2026-12-08
 
 ### Fixed

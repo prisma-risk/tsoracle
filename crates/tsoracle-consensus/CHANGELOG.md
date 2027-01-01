@@ -4,6 +4,17 @@ All notable changes to this crate are documented in this file. The format is bas
 
 ## [Unreleased]
 
+## [2.4.0](https://github.com/prisma-risk/tsoracle/compare/tsoracle-consensus-v2.3.1...tsoracle-consensus-v2.4.0) - 2027-01-01
+
+### Added
+
+- *(server)* answer only after a quorum confirms the leadership ([#781](https://github.com/prisma-risk/tsoracle/pull/781))
+
+### Other
+
+- describe the driver rules without the paxos driver ([#775](https://github.com/prisma-risk/tsoracle/pull/775))
+- use the company name PrismaRisk Inc. in the source headers ([#771](https://github.com/prisma-risk/tsoracle/pull/771))
+
 ## [2.3.1](https://github.com/prisma-risk/tsoracle/compare/tsoracle-consensus-v2.3.0...tsoracle-consensus-v2.3.1) - 2026-10-01
 
 ### Other
