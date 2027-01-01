@@ -21,6 +21,8 @@
 //  limitations under the License.
 //
 
+//! Supervise the standalone gRPC transports and drain them at shutdown.
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -146,16 +148,12 @@ impl TransportHandle {
         fatal: FatalSignal,
         server: tonic::transport::Server,
         routes: tonic::service::Routes,
-        listener: tokio::net::TcpListener,
+        incoming: impl tokio_stream::Stream<Item = std::io::Result<tokio::net::TcpStream>>
+        + Send
+        + 'static,
     ) -> Self {
         Self::spawn_supervised_inner(component, fatal, true, move |shutdown| {
-            serve_with_connection_shutdown(
-                server,
-                routes,
-                tokio_stream::wrappers::TcpListenerStream::new(listener),
-                shutdown,
-                component,
-            )
+            serve_with_connection_shutdown(server, routes, incoming, shutdown, component)
         })
     }
 

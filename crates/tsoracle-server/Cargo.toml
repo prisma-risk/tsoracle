@@ -138,3 +138,11 @@ required-features = ["test-fakes"]
 [[test]]
 name = "get_seq"
 required-features = ["test-support"]
+
+[[test]]
+name = "lease_api"
+required-features = ["test-support"]
+
+[[test]]
+name = "safe_frontier"
+required-features = ["test-support"]

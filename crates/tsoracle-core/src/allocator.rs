@@ -588,8 +588,9 @@ impl Allocator {
     ) -> Result<PhysicalMs, CoreError> {
         let committed = self.committed_high_water().ok_or(CoreError::NotLeader)?;
         // A renewal continues the current bound, so its window starts at the clock. The caller
-        // refuses a TTL above the limit with `LeadLimit::check_end`; here the limit only makes sure
-        // that no prepared bound can pass it.
+        // refuses a TTL above the limit with `LeadLimit::check_end`. Here the limit makes sure that
+        // the new end cannot pass it. The prepared bound can still be above the limit, because it
+        // is never below the committed high-water.
         let requested = self
             .lead_limit
             .window_end(now_ms.get(), now_ms.get(), ttl_ms)

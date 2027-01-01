@@ -310,7 +310,7 @@ pub(crate) async fn serve_admin(
         fatal,
         builder,
         tonic::service::Routes::new(service),
-        listener,
+        tokio_stream::wrappers::TcpListenerStream::new(listener),
     );
     Ok((handle, bound))
 }

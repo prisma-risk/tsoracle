@@ -44,8 +44,7 @@ tsoracle-driver-openraft = { path = "../tsoracle-driver-openraft", version = "3.
 tsoracle-openraft-toolkit = { path = "../tsoracle-openraft-toolkit", version = "2.0.0", features = ["rocksdb-log-store"], optional = true }
 openraft     = { workspace = true, optional = true }
 openraft-legacy = { workspace = true, optional = true }
-# `net` is required for tokio_stream::wrappers::TcpListenerStream, used by the
-# bind-before-spawn peer server in build_openraft.
+# `net` is required for the admin listener and the peer transport tests.
 tokio-stream = { workspace = true, optional = true, features = ["net"] }
 async-trait  = { workspace = true }
 futures      = { workspace = true, optional = true }

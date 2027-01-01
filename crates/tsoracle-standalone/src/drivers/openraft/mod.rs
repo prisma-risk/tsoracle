@@ -33,6 +33,7 @@ use std::time::Duration;
 use openraft::error::RaftError;
 use openraft::{Config, Raft};
 use rocksdb::{ColumnFamilyDescriptor, DB, Options};
+use tonic::transport::server::TcpIncoming;
 use tsoracle_consensus::ConsensusDriver;
 use tsoracle_driver_openraft::{
     HighWaterStateMachine, OpenraftDriver, OpenraftLogCodec, OpenraftPeer, RocksdbSnapshotStore,
@@ -347,7 +348,7 @@ async fn build_openraft_inner(
         fatal.clone(),
         builder,
         tonic::service::Routes::new(peer_service),
-        listener,
+        peer_incoming(listener),
     );
 
     // Bootstrap once (after the peer server is listening).
@@ -444,4 +445,27 @@ async fn build_openraft_inner(
         admin_listen_addr,
         fatal,
     })
+}
+
+fn peer_incoming(listener: tokio::net::TcpListener) -> TcpIncoming {
+    TcpIncoming::from(listener).with_nodelay(Some(true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::peer_incoming;
+    use futures::StreamExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn peer_incoming_disables_nagle_on_the_accepted_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let accepted = peer_incoming(listener).next().await.unwrap().unwrap();
+
+        assert_eq!(accepted.peer_addr().unwrap(), client.local_addr().unwrap());
+        assert!(accepted.nodelay().unwrap(), "TCP_NODELAY is off");
+    }
 }

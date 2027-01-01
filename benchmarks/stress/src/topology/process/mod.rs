@@ -82,6 +82,17 @@ const SHUTDOWN_DRAIN: Duration = Duration::from_millis(100);
 /// the nemesis chaos window stays bounded.
 const RESPAWN_GAP: Duration = Duration::from_millis(50);
 
+// Resume the child if the nemesis is cancelled while it is stopped.
+struct ResumeOnDrop(Option<Pid>);
+
+impl Drop for ResumeOnDrop {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            let _ = kill(pid, Signal::SIGCONT);
+        }
+    }
+}
+
 pub struct ProcessTopology {
     pub controller: ProcessController,
 }
@@ -360,11 +371,11 @@ impl ChaosController for ProcessController {
                     reason: format!("SIGSTOP(pid={pid}): {e}"),
                 };
             }
+            let mut resume = ResumeOnDrop(Some(target));
             tokio::time::sleep(dur).await;
-            // Best-effort: even if SIGCONT errors (e.g. process died
-            // between stop and resume), the chaos op as a whole is
-            // recorded so the supervisor accounts for the window.
-            if let Err(e) = kill(target, Signal::SIGCONT) {
+            let result = kill(target, Signal::SIGCONT);
+            resume.0 = None;
+            if let Err(e) = result {
                 return ChaosOutcome::Failed {
                     reason: format!("SIGCONT(pid={pid}): {e}"),
                 };

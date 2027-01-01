@@ -23,10 +23,7 @@
 
 //! Pool of client tasks issuing GetTs / GetTsBatch.
 //!
-//! MIRRORS `bench-minimal::is_transient` with one local addition:
-//! `FailedPrecondition` is *transient* here because it is the legitimate
-//! failover-fence error code under chaos (see spec § "Client RPC errors").
-//! The two copies are kept in sync manually.
+//! Retries transient transport errors and failover fences under chaos.
 
 use tonic::Code;
 use tsoracle_client::ClientError;
@@ -34,13 +31,20 @@ use tsoracle_client::ClientError;
 pub fn is_transient(err: &ClientError) -> bool {
     match err {
         ClientError::Transport(_) | ClientError::TransportFanout(_) => true,
-        ClientError::Rpc(status) => matches!(
-            status.code(),
+        // Coalesced callers receive the status code and message without the underlying
+        // transport error. Recognize the connection failures seen during a server kill.
+        ClientError::Rpc(status) => match status.code() {
             Code::Unavailable
-                | Code::DeadlineExceeded
-                | Code::ResourceExhausted
-                | Code::FailedPrecondition
-        ),
+            | Code::DeadlineExceeded
+            | Code::ResourceExhausted
+            | Code::FailedPrecondition => true,
+            Code::Unknown => {
+                status.message() == "transport error"
+                    || status.message().starts_with("h2 protocol error: ")
+            }
+            Code::Cancelled => status.message() == "operation was canceled",
+            _ => false,
+        },
         ClientError::NoReachableEndpoints
         | ClientError::InvalidEndpoint(_)
         | ClientError::InvalidCount(_)
@@ -100,10 +104,7 @@ pub async fn client_task(cfg: ClientTaskCfg) -> Result<u64, tsoracle_client::Cli
         .await
         {
             Ok(_) => {}
-            // Stop-driven abort surfaces as `NoReachableEndpoints`. Treat it
-            // as a clean break from warmup rather than a task failure: the
-            // outer harness will call `for handle in handles { _ = h.await }`
-            // and ignore the result.
+            // A stop during warmup returns `NoReachableEndpoints`. End the task cleanly.
             Err(tsoracle_client::ClientError::NoReachableEndpoints)
                 if cfg.stop.load(Ordering::Relaxed) =>
             {
@@ -248,11 +249,21 @@ mod tests {
         assert!(is_transient(&ClientError::Rpc(status)));
         let status = Status::new(Code::FailedPrecondition, "fence active");
         assert!(is_transient(&ClientError::Rpc(status)));
+        let status = Status::unknown("transport error");
+        assert!(is_transient(&ClientError::Rpc(status)));
+        let status = Status::unknown("h2 protocol error: error reading a body from connection");
+        assert!(is_transient(&ClientError::Rpc(status)));
+        let status = Status::cancelled("operation was canceled");
+        assert!(is_transient(&ClientError::Rpc(status)));
     }
 
     #[test]
     fn non_transient_rejected() {
         let status = Status::new(Code::InvalidArgument, "bad batch size");
+        assert!(!is_transient(&ClientError::Rpc(status)));
+        let status = Status::unknown("server error");
+        assert!(!is_transient(&ClientError::Rpc(status)));
+        let status = Status::cancelled("request cancelled by the caller");
         assert!(!is_transient(&ClientError::Rpc(status)));
         assert!(!is_transient(&ClientError::NoReachableEndpoints));
     }

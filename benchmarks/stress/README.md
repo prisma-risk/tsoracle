@@ -63,6 +63,7 @@ The text report ends with:
 - `outcome=Ok | InvariantViolation | ...` — the headline result. Maps to the exit code below.
 - `violations: N` — how many invariant breaks the supervisor recorded.
 - `chaos events: N` — how many nemesis ops were applied.
+- `client task errors: N` lists the terminal errors by client ID. The JSON report includes them in `client_errors`.
 - `latency per client call` — percentiles aggregated across all client tasks, sourced from the supervisor's hdrhistogram (one sample per successful batch, recorded on `batch_idx == 0` so each RPC contributes once regardless of `--batch-size`). Reads as zeros when no batches completed — typically because chaos kept the system down for the entire run (e.g. continuous kills against a 1-node topology, where every kill takes the whole service down).
 
 `--json` produces a one-line JSON report on stdout. Use this for CI parsing. `outcome` is the only field a workflow needs to key off; the rest is supporting evidence.
@@ -71,9 +72,9 @@ The text report ends with:
 
 | Code | Meaning |
 |---|---|
-| 0 | Clean run; no invariant violations |
+| 0 | Run completed without invariant violations or client task errors |
 | 1 | Run completed; at least one invariant violation (real tsoracle bug) |
-| 2 | Configuration / programmer error |
+| 2 | Configuration, programmer, or client task error |
 | 3 | Harness or environment error |
 | 130 | SIGINT |
 

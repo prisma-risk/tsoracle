@@ -64,6 +64,7 @@ pub fn parse_count(input: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("overflow parsing {input:?}"))
 }
 
+use std::future::{Future, pending};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -71,13 +72,16 @@ use std::time::{Duration, Instant};
 use hdrhistogram::Histogram;
 use tokio::runtime::Builder;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use crate::config::{ScenarioKind, StressConfig, TopologyKind};
 use crate::event::SupervisorEvent;
 use crate::git::GitInfo;
 use crate::loadgen::{ClientTaskCfg, client_task};
 use crate::nemesis::{play, random, scenario};
-use crate::report::{LatencyStats, Outcome, RecordedCounts, Report, Throughput};
+use crate::report::{
+    ClientTaskError, HarnessErrorKind, LatencyStats, Outcome, RecordedCounts, Report, Throughput,
+};
 use crate::schedule::{RandomParams, Schedule};
 use crate::supervisor::Supervisor;
 use crate::topology::ChaosController;
@@ -94,6 +98,10 @@ type SpawnedTopology = (
     Box<dyn ChaosController>,
     Vec<String>,
     tokio::task::JoinHandle<Result<(), tsoracle_server::ServerError>>,
+);
+type ClientHandle = (
+    ClientId,
+    JoinHandle<Result<u64, tsoracle_client::ClientError>>,
 );
 
 /// Histogram upper bound (60 seconds, microseconds).
@@ -227,107 +235,52 @@ pub fn run(cfg: StressConfig) -> Result<Report, anyhow::Error> {
     let stop = Arc::new(AtomicBool::new(false));
     let transient_retries = Arc::new(AtomicU64::new(0));
 
-    // The controller must remain alive across the loadgen `block_on` (for
-    // nemesis playback) and then be consumed by `shutdown(self: Box<Self>)`
-    // afterwards. `block_on` requires a `'static` future, which precludes
-    // borrowing `controller`; Arc<dyn ChaosController> would forbid the
-    // by-value shutdown. We park the box in `Arc<Mutex<Option<...>>>` and
-    // `.take()` it once playback finishes, then call `shutdown` on the
-    // recovered box.
-    let controller_slot: Arc<parking_lot::Mutex<Option<Box<dyn ChaosController>>>> =
-        Arc::new(parking_lot::Mutex::new(Some(controller)));
+    let mut controller_slot = Some(controller);
 
-    let cfg_for_client = cfg.clone();
-    let schedule_for_client = schedule.clone();
-    let stop_for_client = stop.clone();
-    let transient_retries_for_client = transient_retries.clone();
-    let event_tx_for_client = event_tx.clone();
-    let controller_for_nemesis = controller_slot.clone();
-    let endpoints_for_client = endpoints.clone();
+    let client_result = client_rt.block_on(async {
+        let client = Arc::new(tsoracle_client::Client::connect(endpoints).await?);
+        let mut handles = Vec::with_capacity(cfg.clients);
 
-    let load_result = client_rt.block_on(async move {
-        let client = Arc::new(tsoracle_client::Client::connect(endpoints_for_client).await?);
-        let mut handles = Vec::with_capacity(cfg_for_client.clients);
-
-        for client_idx in 0..cfg_for_client.clients {
+        for client_idx in 0..cfg.clients {
             let task_cfg = ClientTaskCfg {
                 client_id: ClientId(client_idx as u32),
                 client: client.clone(),
-                batch_size: cfg_for_client.batch_size,
-                warmup_iters: cfg_for_client.warmup,
-                liveness_deadline: cfg_for_client.liveness_deadline,
-                stop: stop_for_client.clone(),
-                tx: event_tx_for_client.clone(),
-                transient_retries: transient_retries_for_client.clone(),
+                batch_size: cfg.batch_size,
+                warmup_iters: cfg.warmup,
+                liveness_deadline: cfg.liveness_deadline,
+                stop: stop.clone(),
+                tx: event_tx.clone(),
+                transient_retries: transient_retries.clone(),
             };
-            handles.push(tokio::spawn(client_task(task_cfg)));
+            handles.push((task_cfg.client_id, tokio::spawn(client_task(task_cfg))));
         }
 
         let t0 = Instant::now();
 
-        // Apply burst loadgen pause if any.
-        let stop_for_burst = stop_for_client.clone();
-        let schedule_for_burst = schedule_for_client.clone();
-        let burst_fut = async move {
-            if let Some(pause) = schedule_for_burst.loadgen_pause.clone() {
-                tokio::time::sleep(pause.at).await;
-                stop_for_burst.store(true, Ordering::Relaxed);
-                tokio::time::sleep(pause.dur).await;
-                stop_for_burst.store(false, Ordering::Relaxed);
-            } else {
-                std::future::pending::<()>().await
-            }
-        };
+        // --ops mode is not yet wired; use the placeholder duration.
+        let duration = cfg.duration.unwrap_or(Duration::from_secs(30));
+        let (client_errors, client_join_error) = drive_clients(
+            &mut controller_slot,
+            &schedule,
+            &event_tx,
+            t0,
+            &stop,
+            handles,
+            tokio::time::sleep(duration),
+        )
+        .await;
 
-        let nemesis_fut = {
-            let schedule = schedule_for_client.clone();
-            let event_tx = event_tx_for_client.clone();
-            let controller_slot = controller_for_nemesis.clone();
-            async move {
-                // We hold the controller out of the slot for the duration of
-                // playback. After playback, we put it back so the outer
-                // function can `take()` it and call shutdown.
-                let controller_box = controller_slot.lock().take();
-                if let Some(controller_box) = controller_box {
-                    play(&schedule, controller_box.as_ref(), event_tx, t0).await;
-                    *controller_slot.lock() = Some(controller_box);
-                }
-                // Nemesis completion must NOT terminate the run: when the
-                // scenario has zero ops (e.g. `steady`), playback returns
-                // immediately, and tripping the outer `select!` here would
-                // make `--duration` a no-op. Park forever so the timer (or
-                // burst-pause) drives termination.
-                std::future::pending::<()>().await
-            }
-        };
+        anyhow::Ok((t0.elapsed(), client_errors, client_join_error))
+    });
 
-        let timer_fut = async {
-            if let Some(d) = cfg_for_client.duration {
-                tokio::time::sleep(d).await;
-            } else {
-                // --ops mode is not yet wired; sleep a placeholder.
-                tokio::time::sleep(Duration::from_secs(30)).await;
-            }
-        };
-
-        tokio::select! {
-            _ = nemesis_fut => {},
-            _ = timer_fut => {},
-            _ = burst_fut => {},
+    // Shut down even when the client phase failed before starting any tasks.
+    server_rt.block_on(async {
+        if let Some(controller) = controller_slot.take() {
+            controller.shutdown().await;
         }
-        stop_for_client.store(true, Ordering::Relaxed);
-
-        for handle in handles {
-            let _ = handle.await;
-        }
-        let _ = event_tx_for_client.send(SupervisorEvent::End).await;
-        drop(event_tx_for_client);
-
-        anyhow::Ok(t0)
-    })?;
-
-    let t0 = load_result;
-    let elapsed = t0.elapsed();
+        let _ = server_handle.await;
+    });
+    let (elapsed, client_errors, client_join_error) = client_result?;
 
     // Drop the outer event_tx so the supervisor sees channel closure.
     drop(event_tx);
@@ -356,10 +309,16 @@ pub fn run(cfg: StressConfig) -> Result<Report, anyhow::Error> {
         max: merged.max(),
         mean: merged.mean() as u64,
     };
-    let outcome = if supervisor_outcome.violations.is_empty() {
-        Outcome::Ok
-    } else {
+    let outcome = if !supervisor_outcome.violations.is_empty() {
         Outcome::InvariantViolation
+    } else if let Some(kind) = client_join_error {
+        Outcome::HarnessError { kind }
+    } else if let Some(error) = client_errors.first() {
+        Outcome::ProgrammerError {
+            reason: format!("client {}: {}", error.client_id.0, error.reason),
+        }
+    } else {
+        Outcome::Ok
     };
 
     let hostname_str = hostname().unwrap_or_else(|| "unknown".into());
@@ -377,6 +336,7 @@ pub fn run(cfg: StressConfig) -> Result<Report, anyhow::Error> {
         throughput,
         latency_per_call_us: latency,
         transient_retries: transient_retries.load(Ordering::Relaxed),
+        client_errors,
         out_of_range_samples: 0,
         violations: supervisor_outcome.violations,
         chaos_events: supervisor_outcome.chaos_events,
@@ -384,18 +344,72 @@ pub fn run(cfg: StressConfig) -> Result<Report, anyhow::Error> {
         outcome,
     };
 
-    // Shut topology down cleanly.
-    let final_controller = controller_slot.lock().take();
-    server_rt.block_on(async move {
-        if let Some(controller) = final_controller {
-            controller.shutdown().await;
-        }
-        let _ = server_handle.await;
-    });
-    drop(server_rt);
-    drop(client_rt);
-    drop(control_rt);
     Ok(report)
+}
+
+async fn drive_clients(
+    controller_slot: &mut Option<Box<dyn ChaosController>>,
+    schedule: &Schedule,
+    event_tx: &mpsc::Sender<SupervisorEvent>,
+    t0: Instant,
+    stop: &AtomicBool,
+    handles: Vec<ClientHandle>,
+    end_run: impl Future<Output = ()>,
+) -> (Vec<ClientTaskError>, Option<HarnessErrorKind>) {
+    // Keep ownership through cancellation and every client join.
+    let controller = controller_slot.take();
+    let burst = async {
+        if let Some(pause) = &schedule.loadgen_pause {
+            tokio::time::sleep(pause.at).await;
+            stop.store(true, Ordering::Relaxed);
+            tokio::time::sleep(pause.dur).await;
+            stop.store(false, Ordering::Relaxed);
+        } else {
+            pending::<()>().await
+        }
+    };
+    let nemesis = async {
+        if let Some(controller) = controller.as_deref() {
+            play(schedule, controller, event_tx.clone(), t0).await;
+        }
+        // A completed schedule, including an empty one, leaves the load running.
+        pending::<()>().await
+    };
+    tokio::select! {
+        () = nemesis => {},
+        () = end_run => {},
+        () = burst => {},
+    }
+    stop.store(true, Ordering::Relaxed);
+
+    let mut client_errors = Vec::new();
+    let mut client_join_error = None;
+    for (client_id, handle) in handles {
+        let reason = match handle.await {
+            Ok(Ok(_)) => continue,
+            Ok(Err(error @ tsoracle_client::ClientError::Rpc(_))) => error.to_string(),
+            Ok(Err(error)) => format!("{:#}", anyhow::Error::from(error)),
+            Err(error) => {
+                let reason = error.to_string();
+                client_join_error.get_or_insert_with(|| {
+                    let detail = format!("client {}: {reason}", client_id.0);
+                    if error.is_panic() {
+                        HarnessErrorKind::TokioTaskPanic {
+                            task: "client",
+                            detail,
+                        }
+                    } else {
+                        HarnessErrorKind::HostFault { detail }
+                    }
+                });
+                reason
+            }
+        };
+        client_errors.push(ClientTaskError { client_id, reason });
+    }
+    *controller_slot = controller;
+    let _ = event_tx.send(SupervisorEvent::End).await;
+    (client_errors, client_join_error)
 }
 
 /// Self-test entry point: like `run` but forces an `InvariantViolation`
@@ -465,6 +479,140 @@ fn hostname() -> Option<String> {
             }
         })
         .filter(|host| !host.is_empty())
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use crate::chaos::{ChaosEvent, ChaosOp};
+    use crate::schedule::{ScheduleSource, ScheduledOp};
+    use crate::topology::{NodeId, mem::MemController};
+    use async_trait::async_trait;
+    use tokio::sync::{Notify, Semaphore};
+
+    struct PausingController {
+        server: MemController,
+        started: Arc<Notify>,
+        cancelled: Arc<Semaphore>,
+        lifetime: Arc<()>,
+    }
+
+    #[async_trait]
+    impl ChaosController for PausingController {
+        async fn pause_leader(&self, _: Duration) -> ChaosEvent {
+            struct OnCancel<'a>(&'a Semaphore);
+
+            impl Drop for OnCancel<'_> {
+                fn drop(&mut self) {
+                    self.0.add_permits(2);
+                }
+            }
+
+            let _on_cancel = OnCancel(&self.cancelled);
+            self.started.notify_one();
+            std::future::pending().await
+        }
+
+        async fn kill_leader(&self) -> ChaosEvent {
+            unreachable!()
+        }
+
+        async fn arm_failpoint(&self, _: &str, _: &str) -> ChaosEvent {
+            unreachable!()
+        }
+
+        async fn disarm_failpoint(&self, _: &str) -> ChaosEvent {
+            unreachable!()
+        }
+
+        fn endpoints(&self) -> Vec<String> {
+            self.server.endpoints()
+        }
+
+        fn current_leader(&self) -> Option<NodeId> {
+            self.server.current_leader()
+        }
+
+        async fn shutdown(self: Box<Self>) {
+            Box::new(self.server).shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_nemesis_keeps_server_alive_until_all_clients_end() {
+        let topology = MemTopology::spawn(Duration::ZERO).await.unwrap();
+        let started = Arc::new(Notify::new());
+        let cancelled = Arc::new(Semaphore::new(0));
+        let controller = PausingController {
+            server: topology.controller,
+            started: started.clone(),
+            cancelled: cancelled.clone(),
+            lifetime: Arc::new(()),
+        };
+        let lifetime = Arc::downgrade(&controller.lifetime);
+        let client = Arc::new(
+            tsoracle_client::Client::connect(controller.endpoints())
+                .await
+                .unwrap(),
+        );
+        let mut slot: Option<Box<dyn ChaosController>> = Some(Box::new(controller));
+        let handles = (0..2)
+            .map(|id| {
+                let client = client.clone();
+                let cancelled = cancelled.clone();
+                let lifetime = lifetime.clone();
+                let task = tokio::spawn(async move {
+                    cancelled.acquire().await.unwrap().forget();
+                    assert!(
+                        lifetime.upgrade().is_some(),
+                        "controller dropped before client {id}"
+                    );
+                    client.get_ts().await.map(|ts| ts.0)
+                });
+                (ClientId(id), task)
+            })
+            .collect();
+        let schedule = Schedule {
+            source: ScheduleSource::Named {
+                scenario: "test".into(),
+            },
+            ops: vec![ScheduledOp {
+                at: Duration::ZERO,
+                op: ChaosOp::PauseLeader {
+                    dur: Duration::from_secs(60),
+                },
+            }],
+            total: Duration::from_secs(1),
+            loadgen_pause: None,
+        };
+        let (event_tx, _event_rx) = mpsc::channel(1);
+        let stop = AtomicBool::new(false);
+        // End the run only after the operation starts. It can only end by cancellation.
+        let (errors, join_error) = tokio::time::timeout(
+            Duration::from_secs(10),
+            drive_clients(
+                &mut slot,
+                &schedule,
+                &event_tx,
+                Instant::now(),
+                &stop,
+                handles,
+                started.notified(),
+            ),
+        )
+        .await
+        .expect("clients did not finish");
+
+        assert!(stop.load(Ordering::Relaxed));
+        assert!(errors.is_empty(), "{errors:?}, {join_error:?}");
+        slot.take().expect("controller returned").shutdown().await;
+        tokio::time::timeout(Duration::from_secs(10), topology.server_handle)
+            .await
+            .expect("server did not stop")
+            .unwrap()
+            .unwrap();
+        assert!(lifetime.upgrade().is_none());
+    }
 }
 
 #[cfg(test)]

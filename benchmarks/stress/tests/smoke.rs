@@ -21,7 +21,7 @@
 //  limitations under the License.
 //
 
-//! End-to-end smoke tests for the mem topology. ≤ 30s budget each.
+//! End-to-end smoke tests for the stress harness.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -65,6 +65,27 @@ fn steady_smoke_completes_clean() {
     );
     assert!(report.violations.is_empty(), "got: {:?}", report.violations);
     assert!(report.recorded.timestamps > 0, "no timestamps issued");
+}
+
+#[test]
+fn reports_failed_client_tasks_when_no_timestamps_are_issued() {
+    let mut cfg = base_cfg("steady", 1);
+    cfg.clients = 2;
+    cfg.batch_size = u32::MAX;
+    let report = stress::run(cfg).unwrap();
+
+    assert_eq!(report.recorded.timestamps, 0);
+    assert!(matches!(report.outcome, Outcome::ProgrammerError { .. }));
+    let text = report.render_text();
+    let json: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
+    let failures = json["client_errors"].as_array().unwrap();
+    assert_eq!(failures.len(), 2);
+    for (client_id, failure) in failures.iter().enumerate() {
+        assert_eq!(failure["client_id"], client_id);
+        let reason = failure["reason"].as_str().unwrap();
+        assert!(reason.contains("invalid count"));
+        assert!(text.contains(&format!("client {client_id}: {reason}")));
+    }
 }
 
 #[test]
@@ -150,10 +171,44 @@ fn process_killer_loop_smoke_maintains_invariants() {
     cfg.nodes = 1;
     let report = stress::run(cfg).unwrap();
     assert!(
+        report.recorded.timestamps > 0,
+        "no timestamps issued\n{}",
+        report.render_text(),
+    );
+    assert!(
         matches!(report.outcome, Outcome::Ok),
-        "outcome: {:?}, violations: {:?}",
-        report.outcome,
+        "{}\nviolations: {:?}",
+        report.render_text(),
         report.violations,
     );
-    assert!(report.recorded.timestamps > 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelled_pause_resumes_the_server_process() {
+    use stress::topology::ChaosController;
+    use stress::topology::process::ProcessTopology;
+
+    let controller = ProcessTopology::spawn(1, Duration::ZERO)
+        .await
+        .unwrap()
+        .controller;
+    let client = tsoracle_client::Client::connect(controller.endpoints())
+        .await
+        .unwrap();
+    client.get_ts().await.unwrap();
+
+    // The first poll stops the process. The timeout then drops the pause before it can end.
+    tokio::time::timeout(
+        Duration::from_millis(100),
+        controller.pause_leader(Duration::from_secs(60)),
+    )
+    .await
+    .expect_err("the pause must still be active");
+
+    tokio::time::timeout(Duration::from_secs(10), client.get_ts())
+        .await
+        .expect("the server process is still stopped")
+        .unwrap();
+    Box::new(controller).shutdown().await;
 }
