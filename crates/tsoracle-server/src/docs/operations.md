@@ -8,7 +8,7 @@ Do not run `window_ahead` below 100ms with the file driver. The fsync rate domin
 
 ## Sizing failover_advance
 
-Default is 1 second. On leadership gain, the new leader first computes `serving_floor = max(prior_max + 1, now_ms)` and then persists `requested = serving_floor + failover_advance`. The `+1` is mandatory because `prior_max` is an inclusive high-water: the prior leader could have served `(prior_max, LOGICAL_MAX)`. Larger `failover_advance` values give more headroom against clock skew between old and new leaders; smaller values reduce timestamp "jumps" visible to clients. 1 second is appropriate for most deployments; consider 5-10 seconds if your nodes' clocks may differ by more than a second.
+Default is 1 second. On leadership gain, the new leader first computes `serving_floor = max(prior_max + 1, now_ms)` and then persists `requested = serving_floor + failover_advance`. With a [lead limit](#limiting-the-timestamp-lead), `requested` is smaller if that end is above the limit. The `+1` is mandatory because `prior_max` is an inclusive high-water: the prior leader could have served `(prior_max, LOGICAL_MAX)`. Larger `failover_advance` values give more headroom against clock skew between old and new leaders; smaller values reduce timestamp "jumps" visible to clients. 1 second is appropriate for most deployments; consider 5-10 seconds if your nodes' clocks may differ by more than a second.
 
 ## Leadership confirmation
 
@@ -38,6 +38,30 @@ tsoracle serve --state-dir ./tsoracle-data
 
 `init` refuses to overwrite an existing state file, so accidental rollback is prevented. Pick `MAX_OBSERVED_MILLIS` to be the largest `physical_ms` you have ever served from the prior system, plus a safety margin to account for any timestamps you may have issued but not yet checkpointed. The seed must fit the timestamp layout's 46-bit physical field (`<= PHYSICAL_MS_MAX`).
 
+## Limiting the timestamp lead
+
+Timestamps can go ahead of the wall clock. Each leader change and each lease grant starts above everything that an earlier window made durable, and then adds its own window. The clock catches up only if these events are rare. With many leader changes, or with long leases, the lead grows with no bound.
+
+`--timestamp-lead-limit <duration>` (`TIMESTAMP_LEAD_LIMIT` in the container, `server.timestampLeadLimit` in the chart, `ServerBuilder::timestamp_lead_limit` in an embedded server) bounds the lead. The default is no limit. When the leader makes a window durable, it uses this end:
+
+- Normally the end is the same as without a limit, but at most the clock of the leader plus the limit.
+- If the first timestamp that the leader can give is already above that value, the end is a small step (at most 100 ms) after that first timestamp.
+
+The limit never stops the service, and no timestamp goes back or is given twice. A leader that starts above the limit continues in small steps until its clock catches up. Each further leader change then adds at most 101 ms. The server refuses to start if the limit is smaller than `window_ahead`.
+
+**Leases.** A lease that would end above the limit is refused, and the message names the limit. An acquire with a TTL above the limit gets `INVALID_ARGUMENT`; use a shorter TTL. An acquire with a permitted TTL gets `FAILED_PRECONDITION`, with no leader hint, while the durable high-water is at or above the limit; try again after the clock moved. A renewal gets `FAILED_PRECONDITION` if the lease has a TTL above the limit, which occurs only for a lease from before the limit was set. A holder that repeats its acquire with the same holder epoch and a permitted TTL gets such a lease back unchanged, so its expiry can still be above the limit until it ends. The `ts_upper_bound` of a lease is never below its expiry, but near the limit it can be only 1 ms above the high-water before it. `tsoracle-client` does not retry a refused lease call, so the holder must handle it. The minimum TTL stays `--lease-ttl-floor`: with a limit below it, no lease is possible.
+
+**A wrong clock.** The limit uses only the clock of the current leader. If that clock is behind, the first timestamp is above the limit, so the service continues in small steps and refuses leases until the clock catches up or a leader with a correct clock takes over. If that clock is ahead, the leader gives timestamps up to its own clock plus the limit, and no later leader can take them back. The limit does not protect against a clock that is ahead. Keep the clocks synchronized, and alert on the lead.
+
+**Turning it on.** Each voter can become the leader, and the limit is a setting of each server.
+
+1. Upgrade each server to a version that has the setting, and leave the setting off.
+2. Reduce the lease TTLs that holders request to at most the limit. Wait until each longer lease expired or was released.
+3. Set the limit on each server, one server at a time.
+4. Watch `tsoracle.window.high_water_lead`. The limit holds from the time when each server has the setting and the metric is at or below the limit.
+
+To turn it off, remove the setting. No stored data changes in either direction.
+
 ## Monitoring hooks
 
 The server emits the following signals through the [`metrics`](https://docs.rs/metrics) crate facade. Emission is gated behind the `metrics` Cargo feature on `tsoracle-server` (off by default so the dependency stays opt-in for embedders who do not want it):
@@ -55,6 +79,7 @@ The server emits the following signals through the [`metrics`](https://docs.rs/m
 - `tsoracle.leadership.confirmation_refusals.total` — requests that a serving node refused because no quorum confirmed its leadership in time; also counted in `tsoracle.not_leader.total`. A short burst during a failover or a transfer is normal. A sustained rate means that the leader has no quorum (counter)
 - `tsoracle.window.extensions.total` — number of persist_high_water calls (counter)
 - `tsoracle.window.extension_latency` — duration of persist_high_water (histogram, seconds)
+- `tsoracle.window.high_water_lead` — how far the durable high-water is ahead of the clock of the leader, updated at each move of the high-water and once each second; negative when the clock passed the high-water, and 0 on a node that is not the leader (gauge, seconds). See [Limiting the timestamp lead](#limiting-the-timestamp-lead)
 - `tsoracle.leader_transition.total` — leader-watch saw a state change (counter)
 - `tsoracle.leader_transition.fence_latency` — duration of the failover fence (histogram, seconds)
 - `tsoracle.leader_transition.fence_transient_retries.total` — fence retried a transient consensus error during failover (counter)

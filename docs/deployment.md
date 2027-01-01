@@ -58,6 +58,7 @@ helm install tso oci://ghcr.io/prisma-risk/charts/tsoracle \
 | `tls.allowInsecurePeer` | `false` | Required to render `driver=openraft` with `tls.enabled=false`. Opts out the peer-listener secure-by-default guard at both render and runtime. See [Peer-port trust boundary](operations.md#peer-port-trust-boundary). |
 | `server.windowAhead` | `1s` | How far ahead the allocator extends the high-water on each window extension. See [Sizing window_ahead](operations.md#sizing-window_ahead). |
 | `server.failoverAdvance` | `1s` | How far past `serving_floor` the failover fence advances the high-water on leadership gain. See [Sizing failover_advance](operations.md#sizing-failover_advance). |
+| `server.timestampLeadLimit` | `""` | Limit on how far the high-water can go ahead of the leader's clock, for example `5s`. Empty string means no limit. See [Limiting the timestamp lead](operations.md#limiting-the-timestamp-lead). |
 | `server.logLevel` | `info` | Log level passed to the server (`error`, `warn`, `info`, `debug`, `trace`). |
 | `persistence.size` | `1Gi` | PVC size per pod. |
 | `persistence.storageClassName` | `""` | StorageClass for PVCs. Empty string means "use the cluster default". |

@@ -36,6 +36,10 @@ spec:
               value: {{ .Values.server.windowAhead | quote }}
             - name: FAILOVER_ADVANCE
               value: {{ .Values.server.failoverAdvance | quote }}
+            {{- with .Values.server.timestampLeadLimit }}
+            - name: TIMESTAMP_LEAD_LIMIT
+              value: {{ . | quote }}
+            {{- end }}
             - name: LOG_LEVEL
               value: {{ .Values.server.logLevel | quote }}
             {{- if .Values.tls.enabled }}

@@ -34,7 +34,7 @@ use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 use cli::{Cli, Cmd, CommonServeArgs, ServeCmd};
 use tracing_subscriber::EnvFilter;
-use tsoracle_server::Server;
+use tsoracle_server::{Server, ServerBuilder};
 use tsoracle_standalone::{DriverConfig, Standalone};
 
 #[cfg(feature = "openraft")]
@@ -385,6 +385,22 @@ async fn wait_for_stop(
     }
 }
 
+/// A server builder with the settings that every driver shares.
+fn server_builder(common: &CommonServeArgs) -> Result<ServerBuilder> {
+    let builder = Server::builder()
+        .window_ahead(common.window_ahead)
+        .failover_advance(common.failover_advance)
+        .lease_ttl_floor(common.lease_ttl_floor)
+        .lease_ttl_ceiling(common.lease_ttl_ceiling)
+        .heartbeat_interval(common.heartbeat_interval);
+    match common.timestamp_lead_limit {
+        Some(limit) => builder
+            .timestamp_lead_limit(limit)
+            .context("--timestamp-lead-limit"),
+        None => Ok(builder),
+    }
+}
+
 async fn run_serve(common: CommonServeArgs, cfg: DriverConfig) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_new(&common.log).unwrap_or_else(|_| EnvFilter::new("info")))
@@ -397,18 +413,14 @@ async fn run_serve(common: CommonServeArgs, cfg: DriverConfig) -> Result<()> {
 
     install_metrics_exporter(&common)?;
 
+    // Refuse a bad setting before the node joins its cluster.
+    let builder = server_builder(&common)?;
     let mut node: Standalone = tsoracle_standalone::build(cfg)
         .await
         .context("driver bootstrap")?;
     let drain = node.take_drain();
     let tls = client_tls_config(&common)?;
-    let mut builder = Server::builder()
-        .consensus_driver(node.driver.clone())
-        .window_ahead(common.window_ahead)
-        .failover_advance(common.failover_advance)
-        .lease_ttl_floor(common.lease_ttl_floor)
-        .lease_ttl_ceiling(common.lease_ttl_ceiling)
-        .heartbeat_interval(common.heartbeat_interval);
+    let mut builder = builder.consensus_driver(node.driver.clone());
     if let Some(tls) = tls {
         builder = builder.tls_config(tls);
     }

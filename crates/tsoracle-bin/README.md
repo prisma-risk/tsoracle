@@ -38,7 +38,7 @@ let batch = client.get_ts_batch(64).await?;  // amortize RPC cost across many ID
 - `tsoracle export file --state-dir <dir> [--compact]` emits the stopped-state receipt as JSON. Requires `stopped-state-export` and `file`. See the [capture contract](https://github.com/prisma-risk/tsoracle/blob/main/docs/stopped-file-export.md).
 - `tsoracle init --seed-physical-ms <ms>` — initialize a fresh file-driver state directory seeded at a given high-water, without serving.
 
-Every `serve` subcommand shares the common knobs `--listen` (default `127.0.0.1:50551`), `--window-ahead`, `--failover-advance`, `--log`, and TLS/mTLS for the client API (`--tls-cert`, `--tls-key`, `--tls-client-ca`). The openraft driver adds its own peer-transport mTLS flags (`--peer-tls-*`). Run `tsoracle serve <driver> --help` for the full list.
+Every `serve` subcommand shares the common knobs `--listen` (default `127.0.0.1:50551`), `--window-ahead`, `--failover-advance`, `--timestamp-lead-limit`, `--log`, and TLS/mTLS for the client API (`--tls-cert`, `--tls-key`, `--tls-client-ca`). The openraft driver adds its own peer-transport mTLS flags (`--peer-tls-*`). Run `tsoracle serve <driver> --help` for the full list.
 
 ## Feature flags
 

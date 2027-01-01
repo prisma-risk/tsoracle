@@ -53,7 +53,7 @@ Allocate `count` consecutive timestamps. Only the current leader serves this RPC
 | `INVALID_ARGUMENT` | `count == 0` or `count > LOGICAL_MAX + 1` (i.e. `count > 262_144`). | — |
 | `OUT_OF_RANGE` | The requested grant would exceed the 46-bit `physical_ms` field or the 18-bit logical field. | — |
 | `UNAVAILABLE` | The leader's persist path returned a transient driver error (the window advance did not commit), and a quorum confirmed the leadership. Clients may retry. A leader without a quorum returns `FAILED_PRECONDITION` instead. | — |
-| `INTERNAL` | A bug-class error: window-exhausted with no extension available, persist hardware failure, or a violated allocator invariant. Clients should not retry without inspection. | — |
+| `INTERNAL` | A bug-class error: a window extension that did not move the durable high-water (`window exhausted`), persist hardware failure, or a violated allocator invariant. Clients should not retry without inspection. | — |
 
 `tsoracle-client` filters the `tsoracle-leader-hint-bin` trailer out of `FAILED_PRECONDITION` errors before surfacing the `Status` to caller code (it is consumed as a routing hint, not propagated). Other gRPC clients see the trailer as standard binary metadata.
 
@@ -144,8 +144,8 @@ Acquire or idempotently re-acquire a stamping lease for an opaque holder group. 
 
 | `tonic::Code` | When | Trailer |
 |---|---|---|
-| `FAILED_PRECONDITION` | This node is not the leader, the requested holder epoch is stale, or the driver persists leases only after a format activation the cluster has not run yet (openraft: write version 7). | Leader hint on not-leader only |
-| `INVALID_ARGUMENT` | Empty/oversized holder or TTL outside server bounds. | — |
+| `FAILED_PRECONDITION` | This node is not the leader, the requested holder epoch is stale, the driver persists leases only after a format activation the cluster has not run yet (openraft: write version 7), or the high-water is already at or above the [timestamp lead limit](operations.md#limiting-the-timestamp-lead). | Leader hint on not-leader only |
+| `INVALID_ARGUMENT` | Empty/oversized holder or TTL outside server bounds, including a TTL above the [timestamp lead limit](operations.md#limiting-the-timestamp-lead). | — |
 | `UNIMPLEMENTED` | The consensus driver does not support durable leases. | — |
 | `UNAVAILABLE` | A transient high-water or lease-set persist failure occurred before the grant committed in memory. | — |
 | `INTERNAL` | Permanent driver fault or allocator invariant violation. | — |
@@ -162,7 +162,7 @@ Advance a live lease's bound and expiry, re-arming its acquire-time TTL.
 
 | `tonic::Code` | When | Trailer |
 |---|---|---|
-| `FAILED_PRECONDITION` | Not leader, expired lease, superseded lease, or lease format not yet activated. | Leader hint on not-leader only |
+| `FAILED_PRECONDITION` | Not leader, expired lease, superseded lease, lease format not yet activated, or a lease TTL above the [timestamp lead limit](operations.md#limiting-the-timestamp-lead). | Leader hint on not-leader only |
 | `NOT_FOUND` | Unknown lease id. | — |
 | `UNIMPLEMENTED` | The consensus driver does not support durable leases. | — |
 | `UNAVAILABLE` | Transient persist failure before the renewal committed in memory. | — |
@@ -332,6 +332,7 @@ These come from `CommonServeArgs`. Every `serve` mode accepts them with the same
 | `--listen` | `SocketAddr` | `127.0.0.1:50551` | Client-facing gRPC listen address (the `TsoService` port). |
 | `--window-ahead` | duration (humantime) | `3s` | How far ahead of wall-clock the leader advances its persisted high-water. Higher values reduce extension frequency at the cost of a larger jump of the timestamps after a failover. See [Sizing window_ahead](operations.md#sizing-window_ahead). |
 | `--failover-advance` | duration | `1s` | How far past the recovered high-water the failover fence advances on leadership gain. Must exceed the worst-case wall-clock skew between leaders. See [Sizing failover_advance](operations.md#sizing-failover_advance). |
+| `--timestamp-lead-limit` | duration | *(no limit)* | Limit on how far the persisted high-water can go ahead of the leader's clock. Must not be smaller than `--window-ahead`. A lease with a longer TTL is refused. See [Limiting the timestamp lead](operations.md#limiting-the-timestamp-lead). |
 | `--lease-ttl-floor` | duration | `5s` | Lower bound on requested lease TTLs. |
 | `--lease-ttl-ceiling` | duration | `300s` | Upper bound on requested lease TTLs. |
 | `--log` | string | `info` | `tracing` env-filter directive (`info`, `debug`, `tsoracle_server=debug,info`, etc.). |

@@ -20,7 +20,7 @@ failpoints = ["tsoracle-server/failpoints", "tsoracle-failpoint/failpoints"]
 metrics = ["tsoracle-client/metrics", "dep:metrics", "dep:metrics-util", "dep:tokio-stream"]
 dst = ["dep:turmoil", "dep:tsoracle-server-testkit", "dep:tsoracle-consensus", "dep:async-trait", "tsoracle-server/test-fakes"]
 # End-to-end tests that run the real server on an in-process openraft node. Off by default because it builds rocksdb; `--all-features` in CI turns it on.
-openraft = ["dep:tsoracle-standalone", "dep:tsoracle-consensus", "dep:tempfile", "dep:tokio-stream"]
+openraft = ["dep:tsoracle-standalone", "dep:tsoracle-consensus", "dep:tempfile", "dep:tokio-stream", "dep:openraft", "dep:rocksdb", "dep:tsoracle-driver-openraft", "dep:tsoracle-openraft-toolkit"]
 # Tests of a leader without a quorum on every driver. They start clusters in one process with the
 # network fakes of the toolkit.
 stale-leader = [
@@ -60,15 +60,19 @@ parking_lot             = { workspace = true, optional = true }
 rocksdb                 = { workspace = true, optional = true }
 tsoracle-driver-file      = { path = "../tsoracle-driver-file", optional = true }
 tsoracle-driver-openraft  = { path = "../tsoracle-driver-openraft", optional = true }
-tsoracle-openraft-toolkit = { path = "../tsoracle-openraft-toolkit", features = ["test-fakes"], optional = true }
+tsoracle-openraft-toolkit = { path = "../tsoracle-openraft-toolkit", features = ["rocksdb-log-store", "test-fakes"], optional = true }
 
 [dev-dependencies]
-h2         = "0.4"
-hyper-util = { version = "0.1", features = ["tokio"] }
-prost      = { workspace = true }
-proptest   = { workspace = true }
-rcgen      = { workspace = true }
-tower      = { version = "0.5", features = ["util"] }
+async-trait          = { workspace = true }
+h2                   = "0.4"
+hyper-util           = { version = "0.1", features = ["tokio"] }
+prost                = { workspace = true }
+proptest             = { workspace = true }
+rcgen                = { workspace = true }
+tempfile             = { workspace = true }
+tower                = { version = "0.5", features = ["util"] }
+tsoracle-consensus   = { path = "../tsoracle-consensus" }
+tsoracle-driver-file = { path = "../tsoracle-driver-file" }
 
 [[test]]
 name = "client_backpressure"
@@ -129,6 +133,10 @@ required-features = ["dst"]
 [[test]]
 name              = "leadership_churn_dst"
 required-features = ["dst"]
+
+[[test]]
+name = "lead_limit_order"
+path = "tests/lead_limit_order/main.rs"
 
 [[test]]
 name              = "openraft_lease_rpc"

@@ -21,6 +21,8 @@
 //  limitations under the License.
 //
 
+//! The command line of the `tsoracle` binary: subcommands, flags and their parsers.
+
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -209,6 +211,11 @@ pub struct CommonServeArgs {
     /// Advance on leadership gain.
     #[arg(long, value_parser = parse_duration, default_value = "1s")]
     pub failover_advance: Duration,
+    /// Limit how far the durable high-water can go ahead of the clock of the
+    /// leader. No limit if not set. Must not be smaller than --window-ahead. A
+    /// lease with a longer TTL is refused.
+    #[arg(long, value_parser = parse_duration)]
+    pub timestamp_lead_limit: Option<Duration>,
     /// Server-enforced lower bound on requested lease TTLs.
     #[arg(long, value_parser = parse_duration, default_value = "5s")]
     pub lease_ttl_floor: Duration,
@@ -322,6 +329,27 @@ mod common_serve_args_tests {
     use super::{Cli, Cmd, ServeCmd};
     use clap::Parser;
     use std::time::Duration;
+
+    #[test]
+    fn timestamp_lead_limit_is_off_unless_set() {
+        for (flags, expected) in [
+            (&[][..], None),
+            (
+                &["--timestamp-lead-limit", "5s"][..],
+                Some(Duration::from_secs(5)),
+            ),
+        ] {
+            let args = ["tsoracle", "serve", "file"].iter().chain(flags);
+            let cli = Cli::try_parse_from(args).unwrap();
+            let Some(Cmd::Serve(serve)) = cli.cmd else {
+                panic!("expected serve command");
+            };
+            let ServeCmd::File(args) = *serve else {
+                panic!("expected file args");
+            };
+            assert_eq!(args.common.timestamp_lead_limit, expected);
+        }
+    }
 
     #[test]
     fn lease_ttl_flags_parse_with_defaults_and_override() {

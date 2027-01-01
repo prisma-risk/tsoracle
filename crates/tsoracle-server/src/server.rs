@@ -21,6 +21,8 @@
 //  limitations under the License.
 //
 
+//! The server builder, the assembled [`Server`] and its serve and shutdown paths.
+
 use core::time::Duration;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -32,7 +34,7 @@ use tsoracle_consensus::ConsensusDriver;
 #[cfg(any(test, feature = "test-fakes"))]
 use tsoracle_core::{CoreError, WindowGrant};
 use tsoracle_core::{
-    DEFAULT_LEASE_TTL_CEILING_MS, DEFAULT_LEASE_TTL_FLOOR_MS, Epoch, PeerEndpoint,
+    DEFAULT_LEASE_TTL_CEILING_MS, DEFAULT_LEASE_TTL_FLOOR_MS, Epoch, LeadLimit, PeerEndpoint,
 };
 use tsoracle_proto::v1::tso_service_server::TsoServiceServer;
 
@@ -61,6 +63,21 @@ pub enum BuildError {
     ZeroMaxSeqBatchKeys,
     #[error("lease_ttl_floor must be non-zero and no greater than lease_ttl_ceiling")]
     LeaseTtlBoundsInvalid,
+}
+
+/// Why [`ServerBuilder::timestamp_lead_limit`] refused a limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum LeadLimitError {
+    /// The limit would make every normal window shorter than `window_ahead`,
+    /// so each one would need more durable writes than configured.
+    #[error(
+        "timestamp_lead_limit ({limit:?}) must not be smaller than window_ahead ({window_ahead:?})"
+    )]
+    BelowWindowAhead {
+        limit: Duration,
+        window_ahead: Duration,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -124,6 +141,7 @@ pub struct ServerBuilder {
     clock: Option<Arc<dyn Clock>>,
     window_ahead: Duration,
     failover_advance: Duration,
+    lead_limit: LeadLimit,
     shutdown_grace: Duration,
     heartbeat_interval: Duration,
     max_seq_count: u32,
@@ -141,6 +159,7 @@ impl Default for ServerBuilder {
             clock: None,
             window_ahead: Duration::from_secs(3),
             failover_advance: Duration::from_secs(1),
+            lead_limit: LeadLimit::UNLIMITED,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             heartbeat_interval: Duration::from_secs(10),
             max_seq_count: tsoracle_core::DEFAULT_MAX_SEQ_COUNT,
@@ -169,6 +188,32 @@ impl ServerBuilder {
     pub fn failover_advance(mut self, failover_advance: Duration) -> Self {
         self.failover_advance = failover_advance;
         self
+    }
+
+    /// Limit how far the durable high-water can go ahead of the clock of the
+    /// leader. The default is no limit.
+    ///
+    /// Each window extension, failover fence and lease bound follows
+    /// [`LeadLimit::window_end`]. The limit never stops the service: if the
+    /// next timestamp is already above the limit, the service continues from
+    /// it in small steps until the clock catches up. A lease that would end
+    /// above the limit is refused, so set a limit only when no holder uses a
+    /// longer TTL.
+    ///
+    /// Refuses a limit that is smaller than the
+    /// [`window_ahead`](Self::window_ahead) that is set at this point, so set
+    /// `window_ahead` first. A longer `window_ahead` that is set later is not
+    /// checked, and the limit then makes each window shorter.
+    pub fn timestamp_lead_limit(mut self, limit: Duration) -> Result<Self, LeadLimitError> {
+        if limit < self.window_ahead {
+            return Err(LeadLimitError::BelowWindowAhead {
+                limit,
+                window_ahead: self.window_ahead,
+            });
+        }
+        let limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+        self.lead_limit = LeadLimit::at_most_ms(limit_ms);
+        Ok(self)
     }
 
     /// Server-enforced lower bound on requested lease TTLs.
@@ -287,12 +332,16 @@ impl ServerBuilder {
             heartbeat_interval: self.heartbeat_interval,
             lease_ttl_floor: self.lease_ttl_floor,
             lease_ttl_ceiling: self.lease_ttl_ceiling,
-            core: Arc::new(ServingCore::new(
-                self.window_ahead,
-                self.max_seq_count,
-                self.max_seq_batch_keys,
-            )),
+            core: Arc::new(
+                ServingCore::new(
+                    self.window_ahead,
+                    self.max_seq_count,
+                    self.max_seq_batch_keys,
+                )
+                .with_lead_limit(self.lead_limit),
+            ),
             reporter,
+            high_water_lead: crate::reporter::HighWaterLeadGauge,
             #[cfg(any(feature = "tls-rustls", feature = "tls-native"))]
             tls_config: self.tls_config,
         })
@@ -329,6 +378,7 @@ pub struct Server {
     /// therefore cannot outlive the server.
     pub(crate) leadership: LeadershipGate,
     pub(crate) reporter: Arc<crate::reporter::Reporter>,
+    high_water_lead: crate::reporter::HighWaterLeadGauge,
     #[cfg(any(feature = "tls-rustls", feature = "tls-native"))]
     pub(crate) tls_config: Option<tonic::transport::ServerTlsConfig>,
 }
@@ -369,6 +419,18 @@ impl Server {
     /// go through it.
     pub fn subscribe(&self) -> watch::Receiver<ServingState> {
         self.core.subscribe()
+    }
+
+    /// Export the lead of the durable high-water over `now_ms`, the clock
+    /// sample of the decision that moved it.
+    pub(crate) fn report_high_water_lead(&self, now_ms: u64) {
+        self.high_water_lead
+            .set(self.core.high_water_lead_secs(now_ms));
+    }
+
+    /// Export a lead of 0, because this node gives no timestamps.
+    pub(crate) fn clear_high_water_lead(&self) {
+        self.high_water_lead.set(None);
     }
 }
 
@@ -467,6 +529,9 @@ impl Server {
             ))
             .catch_unwind()
             .await;
+            // No later sample comes from this node, so do not leave the last
+            // lead behind in the exporter.
+            watch_server.clear_high_water_lead();
             match outcome {
                 Ok(result) => {
                     if let Err(ref _e) = result {

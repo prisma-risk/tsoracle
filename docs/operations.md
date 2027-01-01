@@ -1,6 +1,6 @@
 # Operations
 
-How to run tsoracle in production — the parameters worth tuning (`window_ahead`, `failover_advance`), monitoring, deployment topologies, and the client's retry behavior. Each section is a focused reference; read in any order.
+How to run tsoracle in production — the parameters worth tuning (`window_ahead`, `failover_advance`, the timestamp lead limit), monitoring, deployment topologies, and the client's retry behavior. Each section is a focused reference; read in any order.
 
 ## Sizing window_ahead
 
@@ -10,7 +10,7 @@ Do not run `window_ahead` below 100 ms with the file driver. The fsync rate domi
 
 ## Sizing failover_advance
 
-Default is 1 second. On leadership gain, the new leader first computes `serving_floor = max(prior_max + 1, now_ms)` and then persists `requested = serving_floor + failover_advance`. The `+1` is mandatory because `prior_max` is an inclusive high-water: the prior leader could have served `(prior_max, LOGICAL_MAX)`. Larger `failover_advance` values give more headroom against clock skew between old and new leaders; smaller values reduce timestamp "jumps" visible to clients. 1 second is appropriate for most deployments; consider 5–10 seconds if your nodes' clocks may differ by more than a second.
+Default is 1 second. On leadership gain, the new leader first computes `serving_floor = max(prior_max + 1, now_ms)` and then persists `requested = serving_floor + failover_advance`. With a [lead limit](#limiting-the-timestamp-lead), `requested` is smaller if that end is above the limit. The `+1` is mandatory because `prior_max` is an inclusive high-water: the prior leader could have served `(prior_max, LOGICAL_MAX)`. Larger `failover_advance` values give more headroom against clock skew between old and new leaders; smaller values reduce timestamp "jumps" visible to clients. 1 second is appropriate for most deployments; consider 5–10 seconds if your nodes' clocks may differ by more than a second.
 
 ## Leadership confirmation
 
@@ -28,6 +28,30 @@ What this means for operation:
 Lease TTLs are bounded by the server. The default floor is 5 seconds; it keeps sub-failover TTLs from turning every leadership blip into an availability event. The default ceiling is 300 seconds; it bounds how long a dead holder can stall the lease-aware safe frontier.
 
 As guidance, choose a TTL comfortably above your worst-case tsoracle failover window: leader election, failover fence, and client re-route. Holders should renew at roughly TTL/3 so one missed renewal window does not immediately expire the lease. `failover_advance` needs no lease-specific tuning: lease bounds are committed-high-water values, so the existing fence already advances strictly above every outstanding bound. Granting or renewing a lease advances that same shared high-water; `GetCurrentMaxSafe` may jump forward on lease activity, while `GetSafeFrontier` is the lease-aware surface that accounts for unexpired lease bounds.
+
+## Limiting the timestamp lead
+
+Timestamps can go ahead of the wall clock. Each leader change and each lease grant starts above everything that an earlier window made durable, and then adds its own window. The clock catches up only if these events are rare. With many leader changes, or with long leases, the lead grows with no bound.
+
+`--timestamp-lead-limit <duration>` (`TIMESTAMP_LEAD_LIMIT` in the container, `server.timestampLeadLimit` in the chart, `ServerBuilder::timestamp_lead_limit` in an embedded server) bounds the lead. The default is no limit. When the leader makes a window durable, it uses this end:
+
+- Normally the end is the same as without a limit, but at most the clock of the leader plus the limit.
+- If the first timestamp that the leader can give is already above that value, the end is a small step (at most 100 ms) after that first timestamp.
+
+The limit never stops the service, and no timestamp goes back or is given twice. A leader that starts above the limit continues in small steps until its clock catches up. Each further leader change then adds at most 101 ms. The server refuses to start if the limit is smaller than `window_ahead`.
+
+**Leases.** A lease that would end above the limit is refused, and the message names the limit. An acquire with a TTL above the limit gets `INVALID_ARGUMENT`; use a shorter TTL. An acquire with a permitted TTL gets `FAILED_PRECONDITION`, with no leader hint, while the durable high-water is at or above the limit; try again after the clock moved. A renewal gets `FAILED_PRECONDITION` if the lease has a TTL above the limit, which occurs only for a lease from before the limit was set. A holder that repeats its acquire with the same holder epoch and a permitted TTL gets such a lease back unchanged, so its expiry can still be above the limit until it ends. The `ts_upper_bound` of a lease is never below its expiry, but near the limit it can be only 1 ms above the high-water before it. `tsoracle-client` does not retry a refused lease call, so the holder must handle it. The minimum TTL stays `--lease-ttl-floor`: with a limit below it, no lease is possible.
+
+**A wrong clock.** The limit uses only the clock of the current leader. If that clock is behind, the first timestamp is above the limit, so the service continues in small steps and refuses leases until the clock catches up or a leader with a correct clock takes over. If that clock is ahead, the leader gives timestamps up to its own clock plus the limit, and no later leader can take them back. The limit does not protect against a clock that is ahead. Keep the clocks synchronized, and alert on the lead.
+
+**Turning it on.** Each voter can become the leader, and the limit is a setting of each server.
+
+1. Upgrade each server to a version that has the setting, and leave the setting off.
+2. Reduce the lease TTLs that holders request to at most the limit. Wait until each longer lease expired or was released.
+3. Set the limit on each server, one server at a time.
+4. Watch `tsoracle.window.high_water_lead`. The limit holds from the time when each server has the setting and the metric is at or below the limit.
+
+To turn it off, remove the setting. No stored data changes in either direction.
 
 ## Monitoring hooks
 
@@ -51,6 +75,7 @@ As guidance, choose a TTL comfortably above your worst-case tsoracle failover wi
 - `tsoracle.window.extensions.ignored.not_leader.total` — a persisted window extension was dropped because this node was no longer leader; sustained non-zero rates indicate epoch churn (counter)
 - `tsoracle.window.extensions.ignored.epoch_mismatch.total` — a persisted window extension was dropped because it targeted a superseded epoch (fenced out); sustained non-zero rates indicate epoch churn (counter)
 - `tsoracle.window.extensions.ignored.not_advanced.total` — a persisted window extension did not exceed the current durable bound, so the monotonic bound rejected it; non-zero rates indicate persist reordering (counter)
+- `tsoracle.window.high_water_lead` — how far the durable high-water is ahead of the clock of the leader, updated at each move of the high-water and once each second; negative when the clock passed the high-water, and 0 on a node that is not the leader (gauge, seconds). See [Limiting the timestamp lead](#limiting-the-timestamp-lead)
 - `tsoracle.leader_transition.total` — leader-watch saw a state change (counter)
 - `tsoracle.leader_transition.fence_latency` — duration of the failover fence (histogram, seconds)
 - `tsoracle.leader_transition.fence_transient_retries.total` — fence retried a transient consensus error during failover (counter)

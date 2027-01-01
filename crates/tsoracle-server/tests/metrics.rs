@@ -71,6 +71,15 @@ fn counter_value(snapshot: &[RecordedMetric], name: &str) -> u64 {
     0
 }
 
+fn gauge_value(snapshot: &[RecordedMetric], name: &str) -> Option<f64> {
+    snapshot
+        .iter()
+        .find_map(|(composite, _unit, _desc, value)| match value {
+            DebugValue::Gauge(gauge) if composite.key().name() == name => Some(gauge.into_inner()),
+            _ => None,
+        })
+}
+
 fn histogram_sample_count(snapshot: &[RecordedMetric], name: &str) -> usize {
     for (composite, _unit, _desc, value) in snapshot {
         if composite.kind() == MetricKind::Histogram
@@ -190,6 +199,11 @@ async fn emits_documented_signals_end_to_end() {
     assert!(
         histogram_sample_count(&snapshot, "tsoracle.window.extension_latency") >= 1,
         "tsoracle.window.extension_latency recorded no samples"
+    );
+    assert_eq!(
+        gauge_value(&snapshot, "tsoracle.window.high_water_lead"),
+        Some(0.0),
+        "tsoracle.window.high_water_lead must be 0 after the node stopped as leader"
     );
     assert!(
         counter_value(&snapshot, "tsoracle.leader_transition.total") >= 2,
