@@ -34,13 +34,17 @@
 //! the validation of the request is an answer, also "unknown lease" and "superseded": a leader that
 //! is replaced must not give one from its old table. The confirmation comes before the extension
 //! slot, so a lost quorum does not block the window extensions.
+//!
+//! All waits for other calls come before the one clock sample and before the lease table is read.
+//! Each decision, on an expiry or on the lead limit, thus uses the state after the waits.
 
 use std::sync::Arc;
 
+use tokio::sync::RwLockReadGuard;
 use tonic::Status;
 use tsoracle_consensus::ConsensusError;
 use tsoracle_core::{
-    AcquireDecision, CommitOutcome, CoreError, Epoch, LeaseError, LeaseRecord,
+    AcquireDecision, CommitOutcome, CoreError, Epoch, LeadLimitExceeded, LeaseError, LeaseRecord,
     validate_lease_request,
 };
 use tsoracle_proto::v1::{
@@ -66,10 +70,12 @@ pub(crate) async fn acquire_lease(
         server.lease_ttl_ceiling.as_millis() as u64,
     )
     .map_err(lease_status)?;
+    check_ttl(server, server.clock.now_ms(), req.ttl_ms)
+        .map_err(|exceeded| Status::invalid_argument(lease_above_limit(exceeded)))?;
     confirm_leadership(server, epoch).await?;
 
-    let now_ms = server.clock.now_ms();
-    let slot = server.core.extension_slot().await;
+    let section = enter_lease_section(server, epoch).await?;
+    let now_ms = section.now_ms;
     let decision = server
         .core
         .lease_prepare_acquire(&req.holder, req.holder_epoch, epoch, now_ms)
@@ -87,8 +93,7 @@ pub(crate) async fn acquire_lease(
         AcquireDecision::Grant { supersedes } => supersedes,
     };
 
-    let _gate = slot.drain_barrier().await;
-    let actual = persist_extension_bound(server, &slot, now_ms, req.ttl_ms, epoch).await?;
+    let actual = persist_extension_bound(server, &section.slot, now_ms, req.ttl_ms, epoch).await?;
     let record = LeaseRecord {
         lease_id: actual,
         holder: req.holder,
@@ -129,16 +134,18 @@ pub(crate) async fn renew_lease(
     let epoch = serving_epoch(server)?;
     confirm_leadership(server, epoch).await?;
 
-    let now_ms = server.clock.now_ms();
-    let slot = server.core.extension_slot().await;
+    let section = enter_lease_section(server, epoch).await?;
+    let now_ms = section.now_ms;
     let mut record = server
         .core
         .lease_prepare_renew(req.lease_id, epoch, now_ms)
         .map_err(|error| table_status(server, error))?
         .map_err(lease_status)?;
+    // Only a lease from before the limit was set can have a TTL above it.
+    check_ttl(server, now_ms, record.ttl_ms)
+        .map_err(|exceeded| Status::failed_precondition(lease_above_limit(exceeded)))?;
 
-    let _gate = slot.drain_barrier().await;
-    let actual = persist_renewal_bound(server, &slot, now_ms, record.ttl_ms, epoch).await?;
+    let actual = persist_renewal_bound(server, &section.slot, now_ms, record.ttl_ms, epoch).await?;
     record.ts_upper_bound = actual;
     record.expires_at_ms = now_ms.saturating_add(record.ttl_ms);
     persist_lease_mutation(
@@ -168,8 +175,7 @@ pub(crate) async fn release_lease(
     let epoch = serving_epoch(server)?;
     confirm_leadership(server, epoch).await?;
 
-    let now_ms = server.clock.now_ms();
-    let slot = server.core.extension_slot().await;
+    let section = enter_lease_section(server, epoch).await?;
     let live = server
         .core
         .lease_prepare_release(req.lease_id, epoch)
@@ -178,7 +184,6 @@ pub(crate) async fn release_lease(
         return Ok(ReleaseLeaseResponse {});
     }
 
-    let _gate = slot.drain_barrier().await;
     persist_lease_mutation(
         server,
         LeaseMutation {
@@ -187,7 +192,7 @@ pub(crate) async fn release_lease(
             remove: Some(req.lease_id),
         },
         epoch,
-        now_ms,
+        section.now_ms,
     )
     .await?;
     Ok(ReleaseLeaseResponse {})
@@ -222,6 +227,54 @@ fn table_status(server: &Server, error: CoreError) -> Status {
     }
 }
 
+/// The section in which a lease call reads the lease table, decides and writes.
+///
+/// The slot excludes every other lease mutation and window extension, and the drain barrier
+/// excludes the fence. The table thus changes in this section only through this call or a
+/// step-down, which the epoch checks of the table detect.
+struct LeaseSection<'a> {
+    _drain: RwLockReadGuard<'a, ()>,
+    slot: ExtensionSlot<'a>,
+    /// The clock sample for every decision of the call.
+    now_ms: u64,
+}
+
+/// Wait for the other mutations and for a fence, and then sample the clock.
+///
+/// The sample comes after both waits. An older one can treat a lease that expired during the wait
+/// as live, and can refuse a lease that fits the lead limit because a peer moved the high-water in
+/// the meantime.
+async fn enter_lease_section(
+    server: &Arc<Server>,
+    epoch: Epoch,
+) -> Result<LeaseSection<'_>, Status> {
+    let slot = server.core.extension_slot().await;
+    // A fence clears the epoch before it closes the barrier. Refuse here, so that a call of the old
+    // epoch does not wait for the whole fence.
+    if server.core.serving_epoch() != Some(epoch) {
+        return Err(not_leader(server));
+    }
+    let drain = slot.drain_barrier().await;
+    Ok(LeaseSection {
+        _drain: drain,
+        slot,
+        now_ms: server.clock.now_ms(),
+    })
+}
+
+/// Check that a lease of `ttl_ms` that starts now fits the lead limit. The result depends only on
+/// the TTL. The clock is for the message.
+fn check_ttl(server: &Arc<Server>, now_ms: u64, ttl_ms: u64) -> Result<(), LeadLimitExceeded> {
+    server
+        .core
+        .lead_limit()
+        .check_end(now_ms.saturating_add(ttl_ms), now_ms)
+}
+
+fn lease_above_limit(exceeded: LeadLimitExceeded) -> String {
+    format!("lease refused: {exceeded}")
+}
+
 fn lease_status(error: LeaseError) -> Status {
     match error {
         LeaseError::HolderLenOutOfRange(_) | LeaseError::TtlOutOfRange { .. } => {
@@ -234,11 +287,25 @@ fn lease_status(error: LeaseError) -> Status {
     }
 }
 
-async fn persist_bound(server: &Arc<Server>, requested: u64, epoch: Epoch) -> Result<u64, Status> {
-    match server.consensus.persist_high_water(requested, epoch).await {
-        Ok(actual) => Ok(actual),
-        Err(error) => Err(persist_error_status(server, "persist", error)),
+async fn persist_and_commit_bound(
+    server: &Arc<Server>,
+    requested: u64,
+    epoch: Epoch,
+    now_ms: u64,
+) -> Result<u64, Status> {
+    let actual = match server.consensus.persist_high_water(requested, epoch).await {
+        Ok(actual) => actual,
+        Err(error) => return Err(persist_error_status(server, "persist", error)),
+    };
+    if let CommitOutcome::Ignored(_) = server
+        .core
+        .commit_extension(actual, epoch)
+        .map_err(core_status)?
+    {
+        return Err(not_leader(server));
     }
+    server.report_high_water_lead(now_ms);
+    Ok(actual)
 }
 
 async fn persist_extension_bound(
@@ -255,14 +322,19 @@ async fn persist_extension_bound(
         Err(CoreError::NotLeader) => return Err(not_leader(server)),
         Err(other) => return Err(core_status(other)),
     };
-    let actual = persist_bound(server, requested, epoch).await?;
-    if let CommitOutcome::Ignored(_) = server
-        .core
-        .commit_extension(actual, epoch)
-        .map_err(core_status)?
-    {
-        return Err(not_leader(server));
-    }
+    // The TTL fits, but the high-water is already at the limit. Refuse before the durable write, so
+    // that repeated requests cannot move the high-water further ahead.
+    let limit = server.core.lead_limit();
+    let check_end = |end| {
+        limit
+            .check_end(end, now_ms)
+            .map_err(|exceeded| Status::failed_precondition(lease_above_limit(exceeded)))
+    };
+    check_end(requested)?;
+    let actual = persist_and_commit_bound(server, requested, epoch, now_ms).await?;
+    // A cancelled extension can leave a durable high-water above the one in the allocator.
+    // Reconcile it before checking the bound that the acquire would give to its holder.
+    check_end(actual)?;
     Ok(actual)
 }
 
@@ -284,15 +356,7 @@ async fn persist_renewal_bound(
     if requested == committed {
         return Ok(committed);
     }
-    let actual = persist_bound(server, requested, epoch).await?;
-    if let CommitOutcome::Ignored(_) = server
-        .core
-        .commit_extension(actual, epoch)
-        .map_err(core_status)?
-    {
-        return Err(not_leader(server));
-    }
-    Ok(actual)
+    persist_and_commit_bound(server, requested, epoch, now_ms).await
 }
 
 async fn persist_lease_mutation(
@@ -371,3 +435,6 @@ fn wire(epoch: Epoch) -> Option<EpochWire> {
     let (hi, lo) = epoch.to_wire();
     Some(EpochWire { hi, lo })
 }
+
+#[cfg(test)]
+mod tests;

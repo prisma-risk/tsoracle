@@ -18,6 +18,7 @@ networkPolicy:
 server:
   windowAhead: 3s
   failoverAdvance: 1s
+  timestampLeadLimit: ""    # e.g. 5s; empty means no limit on how far timestamps lead the clock
   logLevel: info
 persistence:
   size: 1Gi

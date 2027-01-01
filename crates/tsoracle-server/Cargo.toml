@@ -108,5 +108,33 @@ name = "heartbeat_into_router"
 required-features = ["test-support", "tracing"]
 
 [[test]]
+name = "lead_limit"
+required-features = ["test-support"]
+
+[[test]]
+name = "lead_limit_rules"
+required-features = ["test-fakes"]
+
+[[test]]
+name = "lead_limit_gauge"
+required-features = ["test-fakes", "metrics"]
+
+[[test]]
+name = "lead_limit_extension"
+required-features = ["test-fakes"]
+
+[[test]]
+name = "lead_limit_waits"
+required-features = ["test-fakes"]
+
+[[test]]
+name = "no_lead_limit"
+required-features = ["test-fakes"]
+
+[[test]]
+name = "no_lead_limit_writes"
+required-features = ["test-fakes"]
+
+[[test]]
 name = "get_seq"
 required-features = ["test-support"]

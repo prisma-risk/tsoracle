@@ -50,7 +50,9 @@ pub mod server_shutdown;
 pub use crate::reporter::Reporter;
 pub use bt::Bt;
 pub use clock::{Clock, SystemClock};
-pub use server::{BuildError, Server, ServerBuilder, ServerError, ServingState, WatchGuard};
+pub use server::{
+    BuildError, LeadLimitError, Server, ServerBuilder, ServerError, ServingState, WatchGuard,
+};
 pub use signal::shutdown_signal;
 
 #[cfg(any(test, feature = "test-fakes"))]

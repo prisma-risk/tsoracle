@@ -33,13 +33,17 @@ fi
 : "${WINDOW_AHEAD:=3s}"
 : "${FAILOVER_ADVANCE:=1s}"
 : "${LOG_LEVEL:=info}"
+timestamp_lead_limit=""
+if [ -n "${TIMESTAMP_LEAD_LIMIT:-}" ]; then
+    timestamp_lead_limit="--timestamp-lead-limit ${TIMESTAMP_LEAD_LIMIT}"
+fi
 metrics=""
 if [ "${NO_METRICS:-false}" = "true" ]; then
     metrics="--no-metrics"
 elif [ -n "${METRICS_LISTEN:-}" ]; then
     metrics="--metrics-listen ${METRICS_LISTEN}"
 fi
-common="--window-ahead ${WINDOW_AHEAD} --failover-advance ${FAILOVER_ADVANCE} --log ${LOG_LEVEL} ${metrics}"
+common="--window-ahead ${WINDOW_AHEAD} --failover-advance ${FAILOVER_ADVANCE} ${timestamp_lead_limit} --log ${LOG_LEVEL} ${metrics}"
 
 # Refuse a paxos cluster. $1 says how the script knows that it is one.
 refuse_paxos() {

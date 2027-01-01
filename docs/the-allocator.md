@@ -8,6 +8,8 @@ tsoracle issues 64-bit monotonic timestamps packed as `physical_ms << 18 | logic
 
 The allocator tracks a *committed high-water* `H` — the persisted upper bound on `physical_ms` that the durable consensus layer has accepted. The allocator will not issue any timestamp with `physical_ms > H`. When approaching exhaustion (or right after a leader transition), the allocator computes `H' = max(H + 1, now_ms) + window_ahead_ms` and asks the driver to persist `H'`. The driver's monotonic-advance semantics return the actual durable value (`max(stored, H')`), which the allocator commits as the new in-memory bound. From that point, the allocator can issue timestamps with `physical_ms` up to the new `H`.
 
+An optional lead limit bounds how far `H` goes ahead of the clock. The end is then at most `now_ms + limit`. If the first value `max(H + 1, now_ms)` is already above that, the end is a small step after the first value, so `H` always advances and the service never stops. See [Limiting the timestamp lead](operations.md#limiting-the-timestamp-lead).
+
 ```mermaid
 stateDiagram-v2
     [*] --> NoEpoch
@@ -37,7 +39,7 @@ A new leader at epoch `E_new` must not issue any timestamp at or below any times
 tsoracle guarantees this through a mandatory failover fence run on every transition into `Leader`. The fence's role here is to give the new leader a *persisted* upper bound that strictly exceeds anything the prior leader could have served, so the new leader's first issued timestamp is unambiguously above it. The argument has three steps:
 
 1. The driver's `load_high_water` returns a linearized read — by contract, the returned value reflects all writes that durably committed before the call started, including writes from any prior leader at any prior epoch.
-2. The fence computes `serving_floor = max(prior_max + 1, now_ms)`, persists `requested = serving_floor + failover_advance` at the new epoch, and waits for the persist to durably commit before allowing the allocator to serve.
+2. The fence computes `serving_floor = max(prior_max + 1, now_ms)`, persists `requested = serving_floor + failover_advance` (or less with a [timestamp lead limit](operations.md#limiting-the-timestamp-lead)) at the new epoch, and waits for the persist to durably commit before allowing the allocator to serve.
 3. The allocator is seeded with both the first legal `physical_ms` (`serving_floor`) and the durable high-water `H` returned by the persist. It will not issue below `serving_floor` or above `H`, so the first timestamp from the new leader is strictly above anything any prior leader could have served.
 
 The orchestration of the fence — drain, load, persist, seed, begin serving — is in [The failover fence](key-subsystems.md#the-failover-fence).

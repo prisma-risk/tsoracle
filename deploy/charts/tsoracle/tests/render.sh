@@ -132,4 +132,14 @@ if helm template t "$chart" --set driver=openraft,tls.allowInsecurePeer=true | g
     echo "empty storageClassName emitted"; exit 1
 fi
 
+# the timestamp lead limit reaches the binary only when it is set
+for shape in "driver=openraft,tls.allowInsecurePeer=true" "driver=file,replicas=1"; do
+    if helm template t "$chart" --set "$shape" | grep -q "TIMESTAMP_LEAD_LIMIT"; then
+        echo "TIMESTAMP_LEAD_LIMIT env injected without a limit ($shape)"; exit 1
+    fi
+    helm template t "$chart" --set "$shape,server.timestampLeadLimit=5s" \
+        | grep -A1 "name: TIMESTAMP_LEAD_LIMIT" | grep -q 'value: "5s"' \
+        || { echo "TIMESTAMP_LEAD_LIMIT env missing ($shape)"; exit 1; }
+done
+
 echo "chart render assertions passed"

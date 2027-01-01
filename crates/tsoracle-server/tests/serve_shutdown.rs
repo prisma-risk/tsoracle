@@ -32,12 +32,14 @@ use std::time::Duration;
 
 use futures::Stream;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 use tsoracle_consensus::{ConsensusDriver, ConsensusError, LeaderState};
-use tsoracle_core::Epoch;
-use tsoracle_proto::v1::{GetTsRequest, GetTsResponse, tso_service_client::TsoServiceClient};
+use tsoracle_core::{Epoch, LeaseRecord};
+use tsoracle_proto::v1::{
+    AcquireLeaseRequest, GetTsRequest, GetTsResponse, tso_service_client::TsoServiceClient,
+};
 use tsoracle_server::{
     Server, ServerError, ServingState, SystemClock,
     test_fakes::{InMemoryDriver, MockClock, StallableDriver},
@@ -200,6 +202,7 @@ async fn client_call_released_during_shutdown_gets_its_answer() {
         stop,
         release,
         mut reply,
+        ..
     } = client_call_in_progress().await;
     tokio::time::pause();
     let stopping = Instant::now();
@@ -241,7 +244,27 @@ async fn client_call_still_in_flight_at_the_shutdown_limit_is_cancelled() {
         stop,
         release,
         reply,
+        driver,
+        mut client,
     } = client_call_in_progress().await;
+    let high_water = driver.inner.current_high_water();
+    timeout(TEST_TIMEOUT, driver.confirmed.notified())
+        .await
+        .expect("the timestamp request must reach leadership confirmation");
+    let lease = tokio::spawn(async move {
+        client
+            .acquire_lease(AcquireLeaseRequest {
+                holder: b"waiting".to_vec(),
+                holder_epoch: 1,
+                ttl_ms: 5_000,
+            })
+            .await
+    });
+    // This TTL fits the limit. Once confirmed, the acquire waits for the extension slot
+    // held by GetTs, so shutdown must cancel it before it can prepare and persist a bound.
+    timeout(TEST_TIMEOUT, driver.confirmed.notified())
+        .await
+        .expect("the acquire must reach leadership confirmation");
     tokio::time::pause();
     let stopping = Instant::now();
     stop.send(()).unwrap();
@@ -251,6 +274,7 @@ async fn client_call_still_in_flight_at_the_shutdown_limit_is_cancelled() {
             .is_err()
     );
     assert!(!reply.is_finished());
+    assert!(!lease.is_finished());
     assert!(!release.is_closed());
 
     timeout(CLIENT_SHUTDOWN_GRACE / 2 + Duration::from_secs(1), serving)
@@ -269,8 +293,15 @@ async fn client_call_still_in_flight_at_the_shutdown_limit_is_cancelled() {
         release.is_closed(),
         "shutdown returned before dropping the request"
     );
+    assert_eq!(driver.inner.current_high_water(), high_water);
+    assert!(driver.inner.current_leases().is_empty());
     tokio::time::resume();
     timeout(TEST_TIMEOUT, reply)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    timeout(TEST_TIMEOUT, lease)
         .await
         .unwrap()
         .unwrap()
@@ -282,6 +313,8 @@ struct ClientCall {
     stop: oneshot::Sender<()>,
     release: oneshot::Sender<()>,
     reply: JoinHandle<Result<GetTsResponse, tonic::Status>>,
+    driver: Arc<GatedPersist>,
+    client: TsoServiceClient<tonic::transport::Channel>,
 }
 
 async fn client_call_in_progress() -> ClientCall {
@@ -294,6 +327,8 @@ async fn client_call_in_progress() -> ClientCall {
         .consensus_driver(driver.clone())
         .clock(clock.clone())
         .window_ahead(Duration::from_secs(1))
+        .timestamp_lead_limit(Duration::from_secs(5))
+        .unwrap()
         .build()
         .unwrap();
     let mut state = server.subscribe();
@@ -301,7 +336,7 @@ async fn client_call_in_progress() -> ClientCall {
     let serving = tokio::spawn(server.serve_with_listener(listener, async {
         shutdown.await.unwrap();
     }));
-    let mut client = timeout(TEST_TIMEOUT, async {
+    let client = timeout(TEST_TIMEOUT, async {
         state
             .wait_for(|state| matches!(state, ServingState::Serving))
             .await
@@ -318,8 +353,9 @@ async fn client_call_in_progress() -> ClientCall {
     *driver.gate.lock().unwrap() = Some(PersistGate { started, released });
     // Move past the initial window so GetTs has to persist an extension.
     clock.advance(2_000);
+    let mut timestamp_client = client.clone();
     let reply = tokio::spawn(async move {
-        client
+        timestamp_client
             .get_ts(GetTsRequest { count: 1 })
             .await
             .map(tonic::Response::into_inner)
@@ -333,6 +369,8 @@ async fn client_call_in_progress() -> ClientCall {
         stop,
         release,
         reply,
+        driver,
+        client,
     }
 }
 
@@ -345,6 +383,7 @@ struct PersistGate {
 struct GatedPersist {
     inner: InMemoryDriver,
     gate: Mutex<Option<PersistGate>>,
+    confirmed: Notify,
 }
 
 #[async_trait::async_trait]
@@ -358,6 +397,7 @@ impl ConsensusDriver for GatedPersist {
     }
 
     async fn confirm_leadership(&self, _epoch: Epoch) -> Result<(), ConsensusError> {
+        self.confirmed.notify_one();
         Ok(())
     }
 
@@ -368,6 +408,18 @@ impl ConsensusDriver for GatedPersist {
             released.await.unwrap();
         }
         self.inner.persist_high_water(at_least, epoch).await
+    }
+
+    async fn load_leases(&self) -> Result<Vec<LeaseRecord>, ConsensusError> {
+        self.inner.load_leases().await
+    }
+
+    async fn persist_leases(
+        &self,
+        live: &[LeaseRecord],
+        epoch: Epoch,
+    ) -> Result<(), ConsensusError> {
+        self.inner.persist_leases(live, epoch).await
     }
 }
 

@@ -6,6 +6,8 @@ tsoracle issues 64-bit monotonic timestamps packed as `physical_ms << 18 | logic
 
 The allocator tracks a *committed high-water* `H` — the persisted upper bound on `physical_ms` that the durable consensus layer has accepted. The allocator will not issue any timestamp with `physical_ms > H`. When approaching exhaustion (or right after a leader transition), the allocator computes `H' = max(H + 1, now_ms) + window_ahead_ms` and asks the driver to persist `H'`. The driver's monotonic-advance semantics return the actual durable value (`max(stored, H')`), which the allocator commits as the new in-memory bound. From that point, the allocator can issue timestamps with `physical_ms` up to the new `H`.
 
+An optional lead limit bounds how far `H` goes ahead of the clock. The end is then at most `now_ms + limit`. If the first value `max(H + 1, now_ms)` is already above that, the end is a small step after the first value, so `H` always advances and the service never stops. `LeadLimit::window_end` holds the rule.
+
 ## Why two-phase extension
 
 Window extension is split into `prepare_window_extension` (sync, no I/O, computes the target) and `commit_window_extension` (sync, applies the persisted value after the driver returns). This split keeps the core algorithm crate sync and runtime-neutral. The server crate is the only place async lives: between `prepare` and `commit` it `await`s `driver.persist_high_water` to durably commit the new bound. Folding the persist inside `try_grant` would drag tokio into the core for a single async call; the prepare/commit shape costs about twenty lines in server glue and keeps the core property-testable in microseconds.
