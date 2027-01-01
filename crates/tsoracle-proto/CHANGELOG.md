@@ -4,6 +4,16 @@ All notable changes to this crate are documented in this file. The format is bas
 
 ## [Unreleased]
 
+## [1.4.0](https://github.com/prisma-risk/tsoracle/compare/tsoracle-proto-v1.3.0...tsoracle-proto-v1.4.0) - 2027-01-01
+
+### Added
+
+- *(server)* answer only after a quorum confirms the leadership ([#781](https://github.com/prisma-risk/tsoracle/pull/781))
+
+### Other
+
+- use the company name PrismaRisk Inc. in the source headers ([#771](https://github.com/prisma-risk/tsoracle/pull/771))
+
 ## [1.3.0](https://github.com/prisma-risk/tsoracle/compare/tsoracle-proto-v1.2.0...tsoracle-proto-v1.3.0) - 2026-07-07
 
 ### Added

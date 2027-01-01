@@ -4,6 +4,12 @@ All notable changes to this crate are documented in this file. The format is bas
 
 ## [Unreleased]
 
+## [1.3.7](https://github.com/prisma-risk/tsoracle/compare/tsoracle-client-v1.3.6...tsoracle-client-v1.3.7) - 2027-01-01
+
+### Other
+
+- updated the following local packages: tsoracle-proto, tsoracle-core
+
 ## [1.3.6](https://github.com/prisma-risk/tsoracle/compare/tsoracle-client-v1.3.5...tsoracle-client-v1.3.6) - 2026-12-24
 
 ### Fixed

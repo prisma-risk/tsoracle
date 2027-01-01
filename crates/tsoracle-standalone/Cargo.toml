@@ -1,6 +1,6 @@
 [package]
 name                   = "tsoracle-standalone"
-version                = "2.0.0"
+version                = "3.0.0"
 edition.workspace      = true
 rust-version.workspace = true
 license.workspace      = true
@@ -29,18 +29,18 @@ metrics  = [
 test-support = []
 
 [dependencies]
-tsoracle-core      = { path = "../tsoracle-core", version = "2.3.1" }
-tsoracle-consensus = { path = "../tsoracle-consensus", version = "2.3.1" }
-tsoracle-server    = { path = "../tsoracle-server", version = "3.3.1" }
+tsoracle-core      = { path = "../tsoracle-core", version = "2.4.0" }
+tsoracle-consensus = { path = "../tsoracle-consensus", version = "2.4.0" }
+tsoracle-server    = { path = "../tsoracle-server", version = "4.0.0" }
 tokio              = { workspace = true, features = ["signal", "net", "rt"] }
 tracing            = { workspace = true }
 thiserror          = { workspace = true }
 
 # file
-tsoracle-driver-file = { path = "../tsoracle-driver-file", version = "2.3.0", optional = true }
+tsoracle-driver-file = { path = "../tsoracle-driver-file", version = "2.4.0", optional = true }
 
 # openraft
-tsoracle-driver-openraft = { path = "../tsoracle-driver-openraft", version = "3.0.0", optional = true }
+tsoracle-driver-openraft = { path = "../tsoracle-driver-openraft", version = "3.1.0", optional = true }
 tsoracle-openraft-toolkit = { path = "../tsoracle-openraft-toolkit", version = "2.0.0", features = ["rocksdb-log-store"], optional = true }
 openraft     = { workspace = true, optional = true }
 openraft-legacy = { workspace = true, optional = true }

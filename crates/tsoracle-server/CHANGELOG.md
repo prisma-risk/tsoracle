@@ -4,6 +4,25 @@ All notable changes to this crate are documented in this file. The format is bas
 
 ## [Unreleased]
 
+## [4.0.0](https://github.com/prisma-risk/tsoracle/compare/tsoracle-server-v3.3.1...tsoracle-server-v4.0.0) - 2027-01-01
+
+### Added
+
+- *(server)* limit timestamp lead over the leader clock ([#787](https://github.com/prisma-risk/tsoracle/pull/787))
+- *(server)* answer only after a quorum confirms the leadership ([#781](https://github.com/prisma-risk/tsoracle/pull/781))
+
+### Fixed
+
+- *(server)* disable Nagle on timestamp and peer connections ([#788](https://github.com/prisma-risk/tsoracle/pull/788))
+- [**breaking**] end each openraft peer call and each server stop at a limit ([#782](https://github.com/prisma-risk/tsoracle/pull/782))
+- *(client)* wait for the next leader during an election ([#777](https://github.com/prisma-risk/tsoracle/pull/777))
+
+### Other
+
+- describe the driver rules without the paxos driver ([#775](https://github.com/prisma-risk/tsoracle/pull/775))
+- use the company name PrismaRisk Inc. in the source headers ([#771](https://github.com/prisma-risk/tsoracle/pull/771))
+- *(server)* pin fence recovery after a NotLeader high-water persist ([#765](https://github.com/prisma-risk/tsoracle/pull/765))
+
 ## [3.3.1](https://github.com/prisma-risk/tsoracle/compare/tsoracle-server-v3.3.0...tsoracle-server-v3.3.1) - 2026-10-01
 
 ### Fixed
