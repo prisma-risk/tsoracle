@@ -23,6 +23,7 @@
 
 //! Final report: outcome, latency, throughput, violations, chaos events.
 
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,7 @@ use crate::chaos::ChaosEvent;
 use crate::config::{StressConfig, TopologyKind};
 use crate::git::GitInfo;
 use crate::schedule::Schedule;
+use crate::types::ClientId;
 use crate::violation::Violation;
 
 #[derive(Debug, Clone)]
@@ -44,11 +46,19 @@ pub struct Report {
     pub throughput: Throughput,
     pub latency_per_call_us: LatencyStats,
     pub transient_retries: u64,
+    /// Terminal client task errors in client ID order.
+    pub client_errors: Vec<ClientTaskError>,
     pub out_of_range_samples: u64,
     pub violations: Vec<Violation>,
     pub chaos_events: Vec<ChaosEvent>,
     pub schedule: Schedule,
     pub outcome: Outcome,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClientTaskError {
+    pub client_id: ClientId,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -129,7 +139,7 @@ impl Report {
             TopologyKind::Raft => "Raft",
             TopologyKind::Process => "Process",
         };
-        format!(
+        let mut text = format!(
             "tsoracle stress — git rev {} (dirty={}), hostname={} topology={topo}\n\
              outcome={outcome_str}\n\
              elapsed:       {:.3} s\n\
@@ -141,7 +151,8 @@ impl Report {
              transient retries:    {}\n\
              out-of-range samples: {}\n\
              violations: {}\n\
-             chaos events: {}\n",
+             chaos events: {}\n\
+             client task errors: {}\n",
             self.git.rev,
             self.git.dirty,
             self.hostname,
@@ -161,7 +172,12 @@ impl Report {
             self.out_of_range_samples,
             self.violations.len(),
             self.chaos_events.len(),
-        )
+            self.client_errors.len(),
+        );
+        for error in &self.client_errors {
+            let _ = writeln!(text, "  client {}: {}", error.client_id.0, error.reason);
+        }
+        text
     }
 
     pub fn render_json(&self) -> String {
@@ -194,6 +210,7 @@ impl Report {
             },
             "latency_per_call_us": self.latency_per_call_us,
             "transient_retries": self.transient_retries,
+            "client_errors": self.client_errors,
             "out_of_range_samples": self.out_of_range_samples,
             "violations": self.violations.iter().map(violation_summary).collect::<Vec<_>>(),
             "chaos_events": self.chaos_events.iter().map(chaos_event_summary).collect::<Vec<_>>(),
@@ -366,6 +383,7 @@ mod tests {
                 mean: 120,
             },
             transient_retries: 0,
+            client_errors: Vec::new(),
             out_of_range_samples: 0,
             violations: Vec::new(),
             chaos_events: Vec::new(),

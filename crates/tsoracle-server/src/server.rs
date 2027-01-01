@@ -21,13 +21,15 @@
 //  limitations under the License.
 //
 
+//! Build the timestamp service and serve it over gRPC.
+
 use core::time::Duration;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::watch;
 use tonic::service::Routes;
-use tonic::transport::Server as TonicServer;
+use tonic::transport::{Server as TonicServer, server::TcpIncoming};
 use tsoracle_consensus::ConsensusDriver;
 #[cfg(any(test, feature = "test-fakes"))]
 use tsoracle_core::{CoreError, WindowGrant};
@@ -584,9 +586,8 @@ impl Server {
         addr: SocketAddr,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), ServerError> {
-        let incoming = tonic::transport::server::TcpIncoming::bind(addr)
-            .map_err(|source| ServerError::Bind { addr, source })?
-            .with_nodelay(Some(true));
+        let incoming =
+            TcpIncoming::bind(addr).map_err(|source| ServerError::Bind { addr, source })?;
         self.serve_incoming(incoming, shutdown).await
     }
 
@@ -625,7 +626,7 @@ impl Server {
 
     async fn serve_incoming(
         self,
-        incoming: tonic::transport::server::TcpIncoming,
+        incoming: TcpIncoming,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), ServerError> {
         #[cfg(any(feature = "tls-rustls", feature = "tls-native"))]
@@ -647,7 +648,7 @@ impl Server {
         let serve = serve_with_connection_shutdown(
             tonic,
             parts.routes,
-            incoming,
+            configure_client_tcp(incoming),
             async {
                 let _ = cancel_rx.await;
             },
@@ -668,6 +669,10 @@ impl Server {
         )
         .await
     }
+}
+
+fn configure_client_tcp(incoming: TcpIncoming) -> TcpIncoming {
+    incoming.with_nodelay(Some(true))
 }
 
 /// RAII handle to the leader-watch task spawned by [`Server::into_router`].
@@ -1061,6 +1066,22 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn client_incoming_disables_nagle_on_the_accepted_socket() {
+        use futures::StreamExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut incoming = configure_client_tcp(listener.into());
+        let accepted = incoming.next().await.unwrap().unwrap();
+
+        assert_eq!(accepted.peer_addr().unwrap(), client.local_addr().unwrap());
+        assert!(accepted.nodelay().unwrap(), "TCP_NODELAY is off");
+    }
 
     #[test]
     fn panic_payload_to_string_recovers_static_str() {

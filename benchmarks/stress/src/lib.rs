@@ -77,7 +77,9 @@ use crate::event::SupervisorEvent;
 use crate::git::GitInfo;
 use crate::loadgen::{ClientTaskCfg, client_task};
 use crate::nemesis::{play, random, scenario};
-use crate::report::{LatencyStats, Outcome, RecordedCounts, Report, Throughput};
+use crate::report::{
+    ClientTaskError, HarnessErrorKind, LatencyStats, Outcome, RecordedCounts, Report, Throughput,
+};
 use crate::schedule::{RandomParams, Schedule};
 use crate::supervisor::Supervisor;
 use crate::topology::ChaosController;
@@ -245,7 +247,7 @@ pub fn run(cfg: StressConfig) -> Result<Report, anyhow::Error> {
     let controller_for_nemesis = controller_slot.clone();
     let endpoints_for_client = endpoints.clone();
 
-    let load_result = client_rt.block_on(async move {
+    let (t0, client_errors, client_join_error) = client_rt.block_on(async move {
         let client = Arc::new(tsoracle_client::Client::connect(endpoints_for_client).await?);
         let mut handles = Vec::with_capacity(cfg_for_client.clients);
 
@@ -260,7 +262,7 @@ pub fn run(cfg: StressConfig) -> Result<Report, anyhow::Error> {
                 tx: event_tx_for_client.clone(),
                 transient_retries: transient_retries_for_client.clone(),
             };
-            handles.push(tokio::spawn(client_task(task_cfg)));
+            handles.push((task_cfg.client_id, tokio::spawn(client_task(task_cfg))));
         }
 
         let t0 = Instant::now();
@@ -317,16 +319,37 @@ pub fn run(cfg: StressConfig) -> Result<Report, anyhow::Error> {
         }
         stop_for_client.store(true, Ordering::Relaxed);
 
-        for handle in handles {
-            let _ = handle.await;
+        let mut client_errors = Vec::new();
+        let mut client_join_error = None;
+        for (client_id, handle) in handles {
+            let reason = match handle.await {
+                Ok(Ok(_)) => continue,
+                Ok(Err(error @ tsoracle_client::ClientError::Rpc(_))) => error.to_string(),
+                Ok(Err(error)) => format!("{:#}", anyhow::Error::from(error)),
+                Err(error) => {
+                    let reason = error.to_string();
+                    client_join_error.get_or_insert_with(|| {
+                        let detail = format!("client {}: {reason}", client_id.0);
+                        if error.is_panic() {
+                            HarnessErrorKind::TokioTaskPanic {
+                                task: "client",
+                                detail,
+                            }
+                        } else {
+                            HarnessErrorKind::HostFault { detail }
+                        }
+                    });
+                    reason
+                }
+            };
+            client_errors.push(ClientTaskError { client_id, reason });
         }
         let _ = event_tx_for_client.send(SupervisorEvent::End).await;
         drop(event_tx_for_client);
 
-        anyhow::Ok(t0)
+        anyhow::Ok((t0, client_errors, client_join_error))
     })?;
 
-    let t0 = load_result;
     let elapsed = t0.elapsed();
 
     // Drop the outer event_tx so the supervisor sees channel closure.
@@ -356,10 +379,16 @@ pub fn run(cfg: StressConfig) -> Result<Report, anyhow::Error> {
         max: merged.max(),
         mean: merged.mean() as u64,
     };
-    let outcome = if supervisor_outcome.violations.is_empty() {
-        Outcome::Ok
-    } else {
+    let outcome = if !supervisor_outcome.violations.is_empty() {
         Outcome::InvariantViolation
+    } else if let Some(kind) = client_join_error {
+        Outcome::HarnessError { kind }
+    } else if let Some(error) = client_errors.first() {
+        Outcome::ProgrammerError {
+            reason: format!("client {}: {}", error.client_id.0, error.reason),
+        }
+    } else {
+        Outcome::Ok
     };
 
     let hostname_str = hostname().unwrap_or_else(|| "unknown".into());
@@ -377,6 +406,7 @@ pub fn run(cfg: StressConfig) -> Result<Report, anyhow::Error> {
         throughput,
         latency_per_call_us: latency,
         transient_retries: transient_retries.load(Ordering::Relaxed),
+        client_errors,
         out_of_range_samples: 0,
         violations: supervisor_outcome.violations,
         chaos_events: supervisor_outcome.chaos_events,
