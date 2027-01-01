@@ -28,6 +28,7 @@
 
 mod allocator;
 mod epoch;
+mod lead_limit;
 mod lease;
 mod peer;
 pub mod seq;
@@ -37,6 +38,7 @@ pub mod docs;
 
 pub use allocator::{Allocator, CommitOutcome, CoreError, IgnoreReason, PhysicalMs, WindowGrant};
 pub use epoch::Epoch;
+pub use lead_limit::{LEAD_LIMIT_STEP_MS, LeadLimit, LeadLimitExceeded};
 pub use lease::{
     AcquireDecision, DEFAULT_LEASE_TTL_CEILING_MS, DEFAULT_LEASE_TTL_FLOOR_MS, LeaseError,
     LeaseRecord, LeaseTable, MAX_LEASE_HOLDER_LEN, validate_lease_request,

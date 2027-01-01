@@ -25,7 +25,7 @@
 //!
 //! The arithmetic here is the inclusive-high-water invariant:
 //!   serving_floor = max(prior_max + 1, now)
-//!   requested     = serving_floor + failover_advance
+//!   requested     = serving_floor + failover_advance, within the lead limit
 //!   actual        = consensus.persist_high_water(requested, epoch)
 //!   allocator.become_leader(serving_floor, actual, epoch)
 //!
@@ -56,6 +56,21 @@ use crate::server::{Server, ServerError};
 // capped at `FENCE_RETRY_CAP`.
 const FENCE_RETRY_BASE: Duration = Duration::from_millis(25);
 const FENCE_RETRY_CAP: Duration = Duration::from_millis(250);
+
+// How often the leader-watch task exports the lead of the high-water over the
+// clock. The lead shrinks with time and not only when a window moves, so a
+// value that is exported only at a window extension goes stale.
+const LEAD_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Resolves when the next sample of the lead is due. Never resolves without the
+/// `metrics` feature, so a build with no exporter has no periodic wake-up.
+async fn lead_sample_due() {
+    if cfg!(feature = "metrics") {
+        tokio::time::sleep(LEAD_SAMPLE_INTERVAL).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
 
 // Rate-limiting for the "fence still stuck" warning (tracing only): warn once
 // when retries first reach WARN_AFTER, then again every WARN_INTERVAL retries
@@ -149,6 +164,10 @@ pub(crate) async fn run_leader_watch(
                         Some(evt) => evt,
                         None => break,
                     },
+                    () = lead_sample_due() => {
+                        server.report_high_water_lead(server.clock.now_ms());
+                        continue;
+                    }
                 }
             }
         };
@@ -186,6 +205,7 @@ pub(crate) async fn run_leader_watch(
                 // (not before) keeps a blocking recorder from delaying it.
                 server.reporter.leader_transitions.increment(1);
                 server.reporter.last_leader_transition.touch_now();
+                server.clear_high_water_lead();
 
                 // Fence with retry. A consensus error here is not automatically
                 // fatal: the post-election window is volatile and `ConsensusError`
@@ -256,11 +276,19 @@ pub(crate) async fn run_leader_watch(
                         // may issue at — strictly above anything the prior
                         // leader could have served. requested = floor + advance
                         // is the pre-extended ceiling we ask the driver to
-                        // persist.
+                        // persist. The lead limit can make the advance shorter,
+                        // but never moves the ceiling below the floor.
                         let now = server.clock.now_ms();
                         let serving_floor = core::cmp::max(prior_max.saturating_add(1), now);
-                        let requested = serving_floor
-                            .saturating_add(server.failover_advance.as_millis() as u64);
+                        let requested = server
+                            .core
+                            .lead_limit()
+                            .window_end(
+                                serving_floor,
+                                now,
+                                server.failover_advance.as_millis() as u64,
+                            )
+                            .unwrap_or(u64::MAX);
 
                         // Persist the fence at the new epoch.
                         let actual = server
@@ -285,6 +313,7 @@ pub(crate) async fn run_leader_watch(
                             lease_records,
                             now,
                         )?;
+                        server.report_high_water_lead(now);
                         drop(drain_guard);
 
                         tsoracle_failpoint::failpoint!("server::fence::after_serving_published");
@@ -398,6 +427,7 @@ pub(crate) async fn run_leader_watch(
                 // cannot delay the safety state change.
                 server.reporter.leader_transitions.increment(1);
                 server.reporter.last_leader_transition.touch_now();
+                server.clear_high_water_lead();
             }
             LeaderState::Unknown => {
                 server.core.step_down(None, None);
@@ -405,6 +435,7 @@ pub(crate) async fn run_leader_watch(
                 // cannot delay the safety state change.
                 server.reporter.leader_transitions.increment(1);
                 server.reporter.last_leader_transition.touch_now();
+                server.clear_high_water_lead();
             }
         }
     }

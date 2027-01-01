@@ -30,7 +30,8 @@ sequenceDiagram
     Svc->>Alloc: prepare_window_extension
     Svc->>Driver: persist_high_water(requested, epoch)
     Driver-->>Svc: actual
-    Svc->>Alloc: commit_window_extension
+    Svc->>Alloc: commit_window_extension and try_grant, in one step
+    Alloc-->>Svc: WindowGrant
     Svc-->>Client: GetTsResponse
 ```
 

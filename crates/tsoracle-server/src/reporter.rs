@@ -82,6 +82,20 @@ impl ReporterHistogram {
     }
 }
 
+/// Lead of the durable high-water over the clock of the leader, in seconds.
+///
+/// The server holds it beside the [`Reporter`] and not inside, because the
+/// fields of `Reporter` are public API.
+pub(crate) struct HighWaterLeadGauge;
+
+impl HighWaterLeadGauge {
+    /// Export `lead_secs`, or 0 when this node is not the leader.
+    pub(crate) fn set(&self, _lead_secs: Option<f64>) {
+        #[cfg(feature = "metrics")]
+        metrics::gauge!("tsoracle.window.high_water_lead").set(_lead_secs.unwrap_or(0.0));
+    }
+}
+
 pub struct ReporterTimestamp {
     local: Arc<AtomicU64>,
 }

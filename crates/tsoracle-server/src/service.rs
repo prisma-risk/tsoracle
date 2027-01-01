@@ -22,6 +22,7 @@
 //
 
 // #[PerformanceCriticalPath]
+//! The gRPC service: the request path of `GetTs`, the window extension and the sequence calls.
 
 use std::sync::Arc;
 use tonic::{Code, Request, Response, Status};
@@ -163,8 +164,8 @@ impl TsoService for TsoServiceImpl {
         // below bumps only on the Ok arm, so `requests.total - success.total`
         // is the failure count — a node rejecting every request shows this
         // total climbing while successes stay flat (vs. flat-at-zero, which is
-        // indistinguishable from no traffic). Outside the retry loop, so a
-        // single-extend-retry call still counts exactly once.
+        // indistinguishable from no traffic). A call that extends the window still
+        // counts exactly once.
         self.server.reporter.get_ts_requests.increment(1);
 
         // Fast NOT_LEADER gate. `serving_epoch` answers the gate without cloning a
@@ -546,72 +547,47 @@ impl TsoServiceImpl {
         Ok((value, epoch))
     }
 
-    /// Take `count` timestamps from the window, and extend the window once if it is exhausted.
+    /// Take `count` timestamps from the window. When the window has no room, go through the
+    /// extension slot.
     async fn allocate(&self, count: u32) -> Result<WindowGrant, Status> {
-        // At most two attempts: the first may return WindowExhausted, in which
-        // case we extend the window and retry once. Every error other than a
-        // first-attempt WindowExhausted — and NotLeader, which needs a metadata
-        // trailer core_status cannot attach — routes through the single
-        // exhaustive CoreError -> Status mapping in `core_status`, so a new
-        // variant compiles and is handled here without editing this match. A
-        // second WindowExhausted (the extension did not help — a driver bug)
-        // therefore surfaces as `core_status`'s Internal mapping.
-        //
-        // This is a divergent `loop` (no `break`, only `return`/`continue`) so
-        // it has type `!` and needs no trailing expression: the `attempt`
-        // counter bounds it to two iterations, and the second iteration's
-        // WindowExhausted falls through the guard into the `core_status` arm
-        // rather than continuing.
-        // Sample the wall clock once for the whole request. The retry's
-        // try_grant and the extension's would_grant / try_prepare all observe
-        // this single instant, so the would_grant recheck predicts the retry
-        // try_grant exactly. Re-reading the clock per call let it advance
-        // between the recheck and the retry, exhausting a zero-slack (small
-        // window_ahead) window — a timing race that surfaced intermittently as
-        // `Internal "window exhausted"`.
         let now_ms = self.server.clock.now_ms();
-        let mut attempt = 0;
-        loop {
-            let outcome = self.server.core.try_grant(now_ms, count);
-            match outcome {
-                Ok(grant) => return Ok(grant),
-                Err(CoreError::NotLeader) => return Err(redirect(&self.server)),
-                Err(CoreError::WindowExhausted) if attempt == 0 => {
-                    self.extend_window(now_ms, count).await?;
-                    attempt += 1;
-                    continue;
-                }
-                Err(other) => return Err(core_status(other)),
-            }
+        match self.server.core.try_grant(now_ms, count) {
+            Err(CoreError::WindowExhausted) => self.extend_window(now_ms, count).await,
+            outcome => outcome.map_err(|error| self.grant_refusal(error)),
         }
     }
 
-    /// Extend the window with single-flight coalescing.
-    ///
-    /// `extension_lock` (a `tokio::sync::Mutex`) is acquired first so only one
-    /// caller in any concurrent burst proceeds into the prepare/persist/commit
-    /// sequence. After acquiring, the caller rechecks whether the window has
-    /// already been extended enough to satisfy its own `count` — if yes, it
-    /// returns without contacting consensus. `count` is the caller's own
-    /// request count, used so the recheck mirrors the outer loop's next
-    /// `try_grant` exactly (a coarser check could skip an extension that the
-    /// outer retry still actually needs).
-    ///
-    /// `now_ms` is the single wall-clock sample taken by `allocate` for the whole
-    /// operation. Both the recheck and the prepare use it (rather than re-reading
-    /// the clock) so the would_grant predicate matches the retry try_grant at the
-    /// same logical instant — see the sampling comment in `allocate`.
-    async fn extend_window(&self, now_ms: u64, count: u32) -> Result<(), Status> {
-        // Single-flight gate: serialize peer extenders so consensus is hit once
-        // per stampede, not once per stampeder. The slot holds `extension_lock`.
-        let slot = self.server.core.extension_slot().await;
+    /// The refusal for a grant that the allocator did not give.
+    fn grant_refusal(&self, error: CoreError) -> Status {
+        match error {
+            // This refusal needs a metadata trailer that `core_status` cannot attach.
+            CoreError::NotLeader => redirect(&self.server),
+            other => core_status(other),
+        }
+    }
 
-        // Recheck-after-acquire: a peer extender may have run prepare → persist →
-        // commit while we waited for the slot. If the outer try_grant retry would
-        // now succeed, skip the consensus round-trip. Uses allocate's single
-        // `now_ms` sample so the predicate matches the retry try_grant.
-        if slot.would_grant(now_ms, count) {
-            return Ok(());
+    /// Take `count` timestamps while this call holds the extension slot, and extend the window for
+    /// them if it still has no room.
+    ///
+    /// The slot admits one caller at a time, in the order in which they came. A caller that waited
+    /// first tries the window that its peers made, so one extension serves a whole burst.
+    ///
+    /// A caller that extends takes its timestamps in the same step that installs the new window
+    /// (see [`ExtensionSlot::commit_and_grant`]). Callers outside the slot cannot use the window
+    /// before it. Each caller thus needs at most one extension of its own, and before that it waits
+    /// for at most one extension of each caller in front of it. `WindowExhausted` after an
+    /// extension means that the driver did not move the high-water, so another try cannot help.
+    ///
+    /// `before_wait_ms` is the clock sample of the first try. The try in the slot uses it again: a
+    /// newer sample can be past the window that a peer just made, and the burst would then need
+    /// more extensions.
+    ///
+    /// [`ExtensionSlot::commit_and_grant`]: crate::serving_core::ExtensionSlot::commit_and_grant
+    async fn extend_window(&self, before_wait_ms: u64, count: u32) -> Result<WindowGrant, Status> {
+        let slot = self.server.core.extension_slot().await;
+        match self.server.core.try_grant(before_wait_ms, count) {
+            Err(CoreError::WindowExhausted) => {}
+            outcome => return outcome.map_err(|error| self.grant_refusal(error)),
         }
 
         // Drain barrier: the fence's write() waits behind this read until our
@@ -620,6 +596,9 @@ impl TsoServiceImpl {
         let _gate = slot.drain_barrier().await;
         tsoracle_failpoint::failpoint!("server::service::extension_gate_held");
 
+        // The end of the new window depends on the clock, so take a sample from after the waits.
+        // The grant below uses the same sample, because the new window has room at that instant.
+        let now_ms = self.server.clock.now_ms();
         let (requested, epoch) =
             match slot.prepare_extension(now_ms, self.server.window_ahead.as_millis() as u64) {
                 Ok(prepared) => prepared,
@@ -627,10 +606,10 @@ impl TsoServiceImpl {
                 Err(CoreError::NotLeader) => return Err(redirect(&self.server)),
                 Err(other) => return Err(core_status(other)),
             };
-        // Count and time only the consensus round-trip itself: the
-        // recheck-after-acquire short-circuit above skips it, and operators
-        // tuning `window_ahead` care about how often a stampede actually
-        // reached persist + how long that took (success or failure).
+        // Count and time only the consensus round-trip itself: a caller that
+        // a peer served does not come here, and operators tuning
+        // `window_ahead` care about how often a stampede actually reached
+        // persist + how long that took (success or failure).
         let extension_started_at = std::time::Instant::now();
         let persist_outcome = self
             .server
@@ -689,10 +668,8 @@ impl TsoServiceImpl {
                 }
             },
         };
-        let commit_outcome = self
-            .server
-            .core
-            .commit_extension(actual, epoch)
+        let (commit_outcome, grant) = slot
+            .commit_and_grant(actual, epoch, now_ms, count)
             .map_err(core_status)?;
         // A dropped commit after a paid-for persist round-trip is benign but
         // worth surfacing: the epoch-fencing / monotonic-bound logic discarded
@@ -707,7 +684,8 @@ impl TsoServiceImpl {
                 .for_reason(_reason)
                 .increment(1);
         }
-        Ok(())
+        self.server.report_high_water_lead(now_ms);
+        grant.map_err(|error| self.grant_refusal(error))
     }
 }
 

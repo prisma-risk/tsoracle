@@ -24,7 +24,7 @@
 // #[PerformanceCriticalPath]
 //! The window allocator state machine. Sync, no I/O.
 
-use crate::{Epoch, LOGICAL_MAX, PHYSICAL_MS_MAX, Timestamp};
+use crate::{Epoch, LOGICAL_MAX, LeadLimit, PHYSICAL_MS_MAX, Timestamp};
 
 /// A `u64` physical-millisecond value proven `<= PHYSICAL_MS_MAX` at
 /// construction.
@@ -300,13 +300,27 @@ enum State {
 
 pub struct Allocator {
     state: State,
+    /// Limit on the end of each durable window. Survives leadership changes.
+    lead_limit: LeadLimit,
 }
 
 impl Allocator {
+    /// An allocator with no limit on the lead. See [`with_lead_limit`](Self::with_lead_limit).
     pub fn new() -> Self {
+        Self::with_lead_limit(LeadLimit::UNLIMITED)
+    }
+
+    /// An allocator whose durable windows follow `lead_limit`. See [`LeadLimit::window_end`].
+    pub fn with_lead_limit(lead_limit: LeadLimit) -> Self {
         Allocator {
             state: State::NotLeader,
+            lead_limit,
         }
+    }
+
+    /// The limit on the lead that each prepared window follows.
+    pub fn lead_limit(&self) -> LeadLimit {
+        self.lead_limit
     }
 
     /// Seed the allocator once the failover fence has durably persisted both
@@ -370,12 +384,10 @@ impl Allocator {
     }
 
     /// Shared count guard for `try_grant` and `would_grant`, kept here so the
-    /// two entry points cannot drift. The server's extension single-flight
-    /// relies on `would_grant(now_ms, count) == true` implying the retry
-    /// `try_grant(now_ms, count)` succeeds (see `service::extend_window`), so
-    /// the set of rejected counts must be identical on both paths — splitting
-    /// this check across both methods would let a future edit to one degrade
-    /// the recheck into a spurious consensus round-trip (or worse).
+    /// two entry points cannot drift. A caller relies on
+    /// `would_grant(now_ms, count) == true` implying that
+    /// `try_grant(now_ms, count)` succeeds on the same state, so the set of
+    /// rejected counts must be identical on both paths.
     ///
     /// `count == 0` reuses the oversized case's `InvalidCount(count)`; since
     /// `count` is `0` there, the surfaced value matches the prior explicit
@@ -458,7 +470,9 @@ impl Allocator {
     /// Hot path. Issue `count` timestamps from the in-memory window.
     ///
     /// Returns `WindowExhausted` when the in-memory remainder cannot cover the request;
-    /// the caller (typically the server) then runs prepare → persist → commit and retries.
+    /// the caller (typically the server) then runs prepare → persist → commit and tries again. A
+    /// caller that shares the allocator must hold one lock over the commit and that try. A peer can
+    /// otherwise use the new window first.
     ///
     /// State is written back only on success: a failed grant (out-of-range or
     /// exhausted window) leaves `next_physical_ms`/`next_logical` untouched.
@@ -489,12 +503,12 @@ impl Allocator {
     }
 
     /// Non-mutating predicate: would `try_grant(now_ms, count)` succeed right
-    /// now? Used by the server's extension single-flight to decide whether a
-    /// peer extender has already added enough room, avoiding a redundant
-    /// `persist_high_water` round-trip. Delegates to the same `project_grant`
-    /// helper `try_grant` uses, so the exhaustion check cannot drift — a
-    /// coarser predicate would risk false positives (skip the extension, then
-    /// fail the outer retry) for requests whose `count` straddles the window edge.
+    /// now? Delegates to the same `project_grant` helper `try_grant` uses, so
+    /// the exhaustion check cannot drift.
+    ///
+    /// The answer holds only while the state does not change. A caller that
+    /// shares the allocator and wants the timestamps must call `try_grant`,
+    /// because a peer can use the room between the two calls.
     pub fn would_grant(&self, now_ms: u64, count: u32) -> bool {
         if Self::validate_count(count).is_err() {
             return false;
@@ -522,7 +536,9 @@ impl Allocator {
     /// Compute the high-water value the caller should durably persist before
     /// calling `try_commit_window_extension`. Does not mutate.
     ///
-    /// Returns `max(committed_high_water + 1, now_ms) + ahead_ms`. The +1 on
+    /// Returns `max(committed_high_water + 1, now_ms) + ahead_ms`, or an earlier
+    /// end if the [`LeadLimit`] requires it (see [`LeadLimit::window_end`]). The
+    /// result is above `committed_high_water` in both cases. The +1 on
     /// `committed_high_water` guarantees forward progress when wall clock is
     /// behind the persisted bound (rare, but possible after a clock-step-back).
     ///
@@ -548,13 +564,14 @@ impl Allocator {
                 );
                 let floor = *committed_high_water + 1;
                 let now_ms = now_ms.get();
-                let requested = core::cmp::max(floor, now_ms).checked_add(ahead_ms).ok_or(
-                    CoreError::WindowExtensionOverflow {
+                let requested = self
+                    .lead_limit
+                    .window_end(core::cmp::max(floor, now_ms), now_ms, ahead_ms)
+                    .ok_or(CoreError::WindowExtensionOverflow {
                         floor,
                         now_ms,
                         ahead_ms,
-                    },
-                )?;
+                    })?;
                 // Re-wrap via `PhysicalMs::try_new`: the only remaining bound
                 // check on this path is on the *derived* sum, no longer on
                 // each input parameter.
@@ -570,15 +587,17 @@ impl Allocator {
         ttl_ms: u64,
     ) -> Result<PhysicalMs, CoreError> {
         let committed = self.committed_high_water().ok_or(CoreError::NotLeader)?;
-        let requested =
-            now_ms
-                .get()
-                .checked_add(ttl_ms)
-                .ok_or(CoreError::WindowExtensionOverflow {
-                    floor: committed,
-                    now_ms: now_ms.get(),
-                    ahead_ms: ttl_ms,
-                })?;
+        // A renewal continues the current bound, so its window starts at the clock. The caller
+        // refuses a TTL above the limit with `LeadLimit::check_end`; here the limit only makes sure
+        // that no prepared bound can pass it.
+        let requested = self
+            .lead_limit
+            .window_end(now_ms.get(), now_ms.get(), ttl_ms)
+            .ok_or(CoreError::WindowExtensionOverflow {
+                floor: committed,
+                now_ms: now_ms.get(),
+                ahead_ms: ttl_ms,
+            })?;
         PhysicalMs::try_new(core::cmp::max(committed, requested))
     }
 

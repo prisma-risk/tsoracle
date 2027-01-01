@@ -25,7 +25,7 @@ Steps, in order:
 1. **Clear serving.** The server rejects `GetTs` with `NOT_LEADER` for the entire duration of the fence.
 2. **Drain in-flight extensions.** Any in-progress `persist_high_water` from a prior epoch is awaited (or its result discarded) before continuing.
 3. **Linearized load.** Call `ConsensusDriver::load_high_water`. The driver MUST guarantee this read reflects all writes durably committed at any prior epoch — see [load_high_water](consensus-integration.md#load_high_water).
-4. **Compute the serving floor and requested ceiling.** `serving_floor = max(prior_max + 1, now_ms)`, then `requested = serving_floor + failover_advance`.
+4. **Compute the serving floor and requested ceiling.** `serving_floor = max(prior_max + 1, now_ms)`, then `requested = serving_floor + failover_advance`, or less with a [timestamp lead limit](operations.md#limiting-the-timestamp-lead).
 5. **Durable persist at the new epoch.** Call `ConsensusDriver::persist_high_water(requested, epoch)`. The returned value is the actual persisted high-water.
 6. **Seed the allocator** with `serving_floor`, the returned high-water, and the epoch.
 7. **Begin serving.**
@@ -47,7 +47,7 @@ sequenceDiagram
     LW->>Gate: write-lock<br/>(drains in-flight extensions)
     LW->>Driver: load_high_water()
     Driver-->>LW: prior_max
-    Note over LW: floor = max(prior_max + 1, now_ms)<br/>requested = floor + failover_advance
+    Note over LW: floor = max(prior_max + 1, now_ms)<br/>requested = floor + failover_advance, or less with a lead limit
     LW->>Driver: persist_high_water(requested, epoch)
     Driver-->>LW: actual
     LW->>Alloc: become_leader(floor, actual, epoch)
@@ -103,18 +103,19 @@ The rule has no setting. A lease that depends on clocks would answer without a r
 
 ## Steady-state window extension
 
-During steady-state serving, a `get_ts` call that finds the allocator's `physical_ms` window exhausted joins a single-flight extension path before retrying. Concurrent callers serialize on `extension_lock`; the first caller persists a new high-water, and later callers recheck the allocator before touching consensus so a stampede normally produces one extension, not one extension per waiter. The path in `tsoracle-server/src/service.rs`:
+During steady-state serving, a `get_ts` call that finds the allocator's `physical_ms` window exhausted joins a single-flight extension path. Concurrent callers serialize on `extension_lock`, in the order in which they come. The first caller persists a new high-water and takes its timestamps from the new window. Each later caller first tries to take its timestamps from that window, so a stampede normally produces one extension, not one extension per waiter. The path in `tsoracle-server/src/service.rs`:
 
 1. `try_grant` returns `CoreError::WindowExhausted` — the current high-water `H` no longer covers `now_ms`.
 2. The service handler calls `extend_window`, taking `extension_lock` so only one extender runs the persist path at a time.
-3. After acquiring the lock, the handler rechecks `would_grant`; if a peer already extended enough room for this request, it returns without contacting consensus.
-4. The handler takes a *read* lock on `extension_gate` to coordinate with the [leader-watch pipeline](#the-leader-watch-pipeline).
-5. The allocator's `prepare_window_extension` (sync) computes `requested = max(H + 1, now_ms) + window_ahead`.
+3. After acquiring the lock, the handler calls `try_grant` again; if a peer already made room for this request, it returns that grant without contacting consensus.
+4. The handler takes a *read* lock on `extension_gate` to coordinate with the [leader-watch pipeline](#the-leader-watch-pipeline). Then it samples the clock, because the end of the new window depends on it.
+5. The allocator's `prepare_window_extension` (sync) computes `requested = max(H + 1, now_ms) + window_ahead`, or an earlier end if a [timestamp lead limit](operations.md#limiting-the-timestamp-lead) requires it. The failover fence uses the same rule for its advance.
 6. The handler `await`s `ConsensusDriver::persist_high_water(requested, epoch)` — this is the fsync point, and where elapsed wall time is mostly spent.
-7. `commit_window_extension` (sync) applies the returned actual durable value to the allocator's in-memory bound.
-8. `try_grant` is retried; a second `WindowExhausted` is treated as a driver bug (`Status::internal`).
+7. In one critical section of the allocator (sync), the handler applies the returned actual durable value to the in-memory bound and takes its own timestamps from the new window. A `WindowExhausted` here means that the driver did not move the high-water, and becomes `Status::internal`.
 
-The cost shape is **one fsync per extension, amortized over `window_ahead_ms × throughput` timestamps** — with `window_ahead = 3s` (the default) at 100 000 requests/sec, that's roughly one fsync per 300 000 timestamps. During a boundary stampede, waiters queue behind the single-flight lock and retry against the same newly committed window. Sizing `window_ahead` to bound the fraction of requests that pay this latency is covered in [Sizing window_ahead](operations.md#sizing-window_ahead).
+The cost shape is **one fsync per extension, amortized over `window_ahead_ms × throughput` timestamps** — with `window_ahead = 3s` (the default) at 100 000 requests/sec, that's roughly one fsync per 300 000 timestamps. During a boundary stampede, waiters queue behind the single-flight lock and take their timestamps from the same newly committed window. Sizing `window_ahead` to bound the fraction of requests that pay this latency is covered in [Sizing window_ahead](operations.md#sizing-window_ahead).
+
+Step 7 is one step for a reason. If the handler installed the window first and took its timestamps later, other callers could use the full window in between, and a healthy leader would refuse the caller that paid for the extension. This is probable when a [timestamp lead limit](operations.md#limiting-the-timestamp-lead) makes the windows short. With one step, each extension serves at least its own caller. A caller with `n` callers in front of it in the queue thus waits for at most `n + 1` extensions, and callers that come later cannot add to that number.
 
 The `prepare → commit` shape (rather than holding the allocator mutex across `await`) is what lets concurrent `get_ts` calls continue serving from the existing window while one of them is mid-extension. See [Prepare-commit split](the-allocator.md#prepare-commit-split) for the rationale.
 
@@ -126,10 +127,10 @@ The contract difference drives the error handling. A window extension is a monot
 
 ## Serving leases
 
-`AcquireLease`, `RenewLease`, and `ReleaseLease` are leader-only and use the same serving gate as `GetTs`. A lease refusal by a node that does not lead always has the leader-hint trailer. Lease orchestration lives outside the performance-critical `service.rs` path: service methods delegate to a lease flow that waits for a [leadership confirmation](#leadership-confirmation), samples the server clock once per RPC and makes every expiry decision against that value.
+`AcquireLease`, `RenewLease`, and `ReleaseLease` are leader-only and use the same serving gate as `GetTs`. A lease refusal by a node that does not lead always has the leader-hint trailer. The lease flow waits for a [leadership confirmation](#leadership-confirmation), then for the extension slot, then for the drain barrier. It then samples the server clock and checks the confirmed epoch under the lock that protects the lease table. The same sample determines expiry and the [timestamp lead limit](operations.md#limiting-the-timestamp-lead) for a new bound. An acquire with a TTL longer than the limit is refused with the other request checks before it waits for confirmation.
 
-Lease grants and renewals allocate their `ts_upper_bound` through the window-extension discipline: take the extension slot, hold the drain-barrier read gate, prepare a high-water advance, call `ConsensusDriver::persist_high_water`, and commit the returned high-water into the allocator. The extension slot is also the lease-mutation lock, so direct window extensions and lease mutations share one durable high-water authority.
+Lease grants and renewals allocate their `ts_upper_bound` through the window-extension discipline: take the extension slot, hold the drain-barrier read gate, prepare a high-water advance, call `ConsensusDriver::persist_high_water`, and commit the returned high-water into the allocator. The extension slot is also the lease-mutation lock, so direct window extensions and lease mutations share one durable high-water authority. For a new lease, the returned high-water must also fit the limit. A cancelled extension can have advanced durable state before the allocator observed it.
 
 After the high-water is persisted, the server builds the lease record set that should be durable after the mutation and calls `ConsensusDriver::persist_leases` before it commits the in-memory lease table or returns the RPC. Both the projection of that set and the in-memory commit check the leader epoch under the lease-table lock and refuse with `NOT_LEADER` once it has moved. The projection needs the check as much as the commit: a step-down clears the lease table, and because `persist_leases` replaces the durable set wholesale, a set projected from the cleared table would drop every other live lease from durable state even though the commit is then refused. A crash between the high-water persist and the lease-set persist only burns a forward timestamp range; it records no lease and never reissues timestamps. A crash after the lease-set persist is recovered by the next leader's fence, which calls `load_leases` and seeds the lease table, dropping records already expired at fence time.
 
-Same-holder, same-epoch acquire is idempotent. A strictly higher holder epoch supersedes the active lease for that holder atomically in the persisted set; the superseded lease can no longer renew, but its bound still contributes to `GetSafeFrontier` until its expiry. Release removes a lease from the frontier immediately and is idempotent for unknown or already-released ids.
+An acquire with a permitted TTL that repeats the holder epoch of a live lease returns that lease unchanged. This also applies when the lease predates the limit and has a bound or expiry above it. A strictly higher holder epoch supersedes the active lease for that holder atomically in the persisted set. The superseded lease can no longer renew, but its bound still contributes to `GetSafeFrontier` until its expiry. Release removes a lease from the frontier immediately and is idempotent for unknown or already-released ids.

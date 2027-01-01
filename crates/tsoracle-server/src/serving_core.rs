@@ -58,8 +58,8 @@ use tokio::sync::{
     watch,
 };
 use tsoracle_core::{
-    AcquireDecision, Allocator, CommitOutcome, CoreError, Epoch, LeaseError, LeaseRecord,
-    LeaseTable, PeerEndpoint, PhysicalMs, SeqAllocator, SeqKey, WindowGrant,
+    AcquireDecision, Allocator, CommitOutcome, CoreError, Epoch, LeadLimit, LeaseError,
+    LeaseRecord, LeaseTable, PeerEndpoint, PhysicalMs, SeqAllocator, SeqKey, WindowGrant,
 };
 
 use crate::server::ServingState;
@@ -128,11 +128,34 @@ impl ServingCore {
         self.allocator.lock().epoch()
     }
 
+    /// Make every durable window follow `lead_limit`. The allocator owns the limit.
+    pub(crate) fn with_lead_limit(self, lead_limit: LeadLimit) -> Self {
+        ServingCore {
+            allocator: Mutex::new(Allocator::with_lead_limit(lead_limit)),
+            ..self
+        }
+    }
+
+    pub(crate) fn lead_limit(&self) -> LeadLimit {
+        self.allocator.lock().lead_limit()
+    }
+
+    /// The lead in seconds: the committed high-water minus `now_ms`. Negative
+    /// when the clock passed the high-water, and `None` when not the leader.
+    pub(crate) fn high_water_lead_secs(&self, now_ms: u64) -> Option<f64> {
+        let (_, high_water) = served_high_water(&self.allocator.lock())?;
+        Some((high_water as f64 - now_ms as f64) / 1_000.0)
+    }
+
     /// Current safe-point in physical-millisecond units, matching the
     /// `GetCurrentMaxSafeResponse.max_safe_physical_ms` contract: the highest
     /// physical_ms such that any timestamp issued at or before this physical_ms
     /// is durably backed by the persisted window. Comes with the epoch that it
     /// belongs to, or is `None` when this node does not serve.
+    ///
+    /// A lead limit only makes a window shorter, so subtracting the full
+    /// `window_ahead` stays conservative: the result can be lower than
+    /// without the limit, never higher.
     pub(crate) fn current_max_safe_physical_ms(&self) -> Option<(Epoch, u64)> {
         let (epoch, persisted) = served_high_water(&self.allocator.lock())?;
         let window_ms = self.window_ahead.as_millis() as u64;
@@ -384,12 +407,6 @@ pub(crate) struct ExtensionSlot<'a> {
 }
 
 impl<'a> ExtensionSlot<'a> {
-    /// Recheck-after-acquire: would the outer retry's `try_grant(now_ms, count)`
-    /// now succeed (a peer extender already made room)?
-    pub(crate) fn would_grant(&self, now_ms: u64, count: u32) -> bool {
-        self.core.allocator.lock().would_grant(now_ms, count)
-    }
-
     /// Compute the pre-extended ceiling to request from consensus, under a single
     /// allocator lock. Returns `Err(CoreError::NotLeader)` if leadership was lost
     /// (no epoch) between the outer fast gate and here — the caller surfaces that
@@ -409,6 +426,34 @@ impl<'a> ExtensionSlot<'a> {
             .try_prepare_window_extension(now_ms, window_ahead_ms)?
             .get();
         Ok((requested, epoch))
+    }
+
+    /// Install a durable window and take `count` timestamps from it, as one step.
+    ///
+    /// Both parts run under one allocator lock, so no other caller can use the new window first.
+    /// The grant succeeds if `actual` is at least the end that
+    /// [`prepare_extension`](Self::prepare_extension) returned for the same `now_ms`. Before this
+    /// step the next free position is at most the start of the millisecond after the old
+    /// high-water, and the prepared end covers both that millisecond and `now_ms`.
+    ///
+    /// The grant is `NotLeader` when the allocator left `epoch`, and `WindowExhausted` when
+    /// `actual` did not move the high-water.
+    pub(crate) fn commit_and_grant(
+        &self,
+        actual: u64,
+        epoch: Epoch,
+        now_ms: u64,
+        count: u32,
+    ) -> Result<(CommitOutcome, Result<WindowGrant, CoreError>), CoreError> {
+        let actual = PhysicalMs::try_new(actual)?;
+        let mut allocator = self.core.allocator.lock();
+        let outcome = allocator.try_commit_window_extension(actual, epoch)?;
+        let grant = if allocator.epoch() == Some(epoch) {
+            allocator.try_grant(now_ms, count)
+        } else {
+            Err(CoreError::NotLeader)
+        };
+        Ok((outcome, grant))
     }
 
     /// Return the existing high-water when a renewal only extends validity.
@@ -445,6 +490,18 @@ mod stopped_change;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_water_lead_is_signed_and_absent_without_leadership() {
+        let core = ServingCore::new(Duration::from_secs(3), 10, 10);
+        assert_eq!(core.high_water_lead_secs(1_000), None);
+        core.begin_serving(1_000, 2_500, Epoch(1), Vec::new(), 1_000)
+            .expect("seed");
+        assert_eq!(core.high_water_lead_secs(1_000), Some(1.5));
+        assert_eq!(core.high_water_lead_secs(3_000), Some(-0.5));
+        core.step_down(None, None);
+        assert_eq!(core.high_water_lead_secs(3_000), None);
+    }
 
     #[test]
     fn step_down_clears_and_publishes_not_serving_with_hint() {
@@ -526,8 +583,7 @@ mod tests {
     #[tokio::test]
     async fn prepare_extension_without_leadership_is_not_leader() {
         // A fresh core is NotLeader (no epoch). prepare_extension must surface
-        // that as `NotLeader` so the caller emits a redirect, and would_grant is
-        // false.
+        // that as `NotLeader` so the caller emits a redirect.
         let core = ServingCore::new(
             Duration::from_secs(3),
             tsoracle_core::DEFAULT_MAX_SEQ_COUNT,
@@ -538,7 +594,89 @@ mod tests {
             slot.prepare_extension(1, 1_000),
             Err(CoreError::NotLeader)
         ));
-        assert!(!slot.would_grant(1, 1));
+    }
+
+    const FULL_MS: u32 = tsoracle_core::LOGICAL_MAX + 1;
+
+    #[tokio::test]
+    async fn the_extender_is_served_from_each_window_that_it_prepared() {
+        const HIGH_WATER: u64 = 5_000;
+        const LIMIT_MS: u64 = 1_000;
+        let limits = [LeadLimit::UNLIMITED, LeadLimit::at_most_ms(LIMIT_MS)];
+        // The last clock before the limit gives a window of one millisecond.
+        let clocks = [
+            0,
+            HIGH_WATER + 1 - LIMIT_MS,
+            HIGH_WATER,
+            HIGH_WATER + 1,
+            HIGH_WATER + 9,
+        ];
+        for lead_limit in limits {
+            for now_ms in clocks {
+                for used in [0, 1, FULL_MS] {
+                    for ahead_ms in [0, 3_000] {
+                        let core =
+                            ServingCore::new(Duration::ZERO, 1, 1).with_lead_limit(lead_limit);
+                        core.begin_serving(
+                            HIGH_WATER,
+                            HIGH_WATER,
+                            Epoch(3),
+                            Vec::new(),
+                            HIGH_WATER,
+                        )
+                        .expect("seed");
+                        let slot = core.extension_slot().await;
+                        let (requested, epoch) = slot
+                            .prepare_extension(now_ms, ahead_ms)
+                            .expect("the core leads");
+                        // Peers use the old window while the durable write runs.
+                        if used > 0 {
+                            core.try_grant(0, used).expect("the old window has room");
+                        }
+
+                        let (outcome, grant) = slot
+                            .commit_and_grant(requested, epoch, now_ms, FULL_MS)
+                            .expect("the end is in range");
+                        let case = format!("{lead_limit:?}, {now_ms}, {used}, {ahead_ms}");
+                        assert!(matches!(outcome, CommitOutcome::Applied { .. }), "{case}");
+                        let physical_ms = grant.expect(&case).physical_ms();
+                        assert!(physical_ms >= HIGH_WATER + u64::from(used > 0), "{case}");
+                        assert!(physical_ms <= requested, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_extension_that_does_not_help_gives_no_grant() {
+        let core = ServingCore::new(Duration::ZERO, 1, 1);
+        core.begin_serving(5_000, 5_000, Epoch(3), Vec::new(), 5_000)
+            .expect("seed");
+        let slot = core.extension_slot().await;
+
+        // The driver did not move the high-water.
+        let (outcome, grant) = slot
+            .commit_and_grant(5_000, Epoch(3), 6_000, 1)
+            .expect("in range");
+        assert!(matches!(outcome, CommitOutcome::Ignored(_)));
+        assert!(matches!(grant, Err(CoreError::WindowExhausted)));
+
+        // The node leads a later epoch. The window of the old one is dropped, and the caller gets
+        // no timestamp, although the later epoch has room.
+        core.begin_serving(7_000, 9_000, Epoch(4), Vec::new(), 7_000)
+            .expect("seed");
+        let (outcome, grant) = slot
+            .commit_and_grant(8_000, Epoch(3), 7_000, 1)
+            .expect("in range");
+        assert!(matches!(outcome, CommitOutcome::Ignored(_)));
+        assert!(matches!(grant, Err(CoreError::NotLeader)));
+
+        core.step_down(None, None);
+        let (_, grant) = slot
+            .commit_and_grant(9_500, Epoch(4), 7_000, 1)
+            .expect("in range");
+        assert!(matches!(grant, Err(CoreError::NotLeader)));
     }
 
     #[test]
