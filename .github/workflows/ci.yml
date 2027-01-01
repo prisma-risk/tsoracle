@@ -229,7 +229,7 @@ jobs:
           toolchain: stable
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39  # v2
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908  # v2
         with:
           tool: cargo-llvm-cov
       - name: system deps

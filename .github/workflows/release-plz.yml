@@ -134,7 +134,7 @@ jobs:
       # publish does not build with the workspace crates that are on crates.io.
       - name: check the locks and the build of the crates to publish
         run: python3 scripts/check-release-locks.py
-      - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b  # v0.5
+      - uses: release-plz/action@657f8e1af14ddd2a742c9aa156dcf4074329f273  # v0.5
         id: release-plz
         with:
           command: release
@@ -359,7 +359,7 @@ jobs:
         with:
           packages: protobuf-compiler clang libclang-dev
           version: 1
-      - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b  # v0.5
+      - uses: release-plz/action@657f8e1af14ddd2a742c9aa156dcf4074329f273  # v0.5
         id: release-plz
         with:
           command: release-pr
