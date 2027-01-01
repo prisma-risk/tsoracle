@@ -59,6 +59,7 @@ use crate::chaos::{ChaosEvent, ChaosKind, ChaosOutcome};
 use crate::event::SupervisorEvent;
 use crate::topology::{ChaosController, NodeId, timed_event};
 
+use self::child::spawn_child_in_group;
 pub use self::child::{ChildHandle, ChildSpec, spawn_child, spawn_into, supervise_child};
 pub use self::failpoints_env::FailpointsEnv;
 
@@ -81,6 +82,17 @@ const SHUTDOWN_DRAIN: Duration = Duration::from_millis(100);
 /// within a few hundred microseconds of SIGKILL — but small enough that
 /// the nemesis chaos window stays bounded.
 const RESPAWN_GAP: Duration = Duration::from_millis(50);
+
+// Resume the child if the nemesis is cancelled while it is stopped.
+struct ResumeOnDrop(Option<Pid>);
+
+impl Drop for ResumeOnDrop {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            let _ = kill(pid, Signal::SIGCONT);
+        }
+    }
+}
 
 pub struct ProcessTopology {
     pub controller: ProcessController,
@@ -107,6 +119,14 @@ pub struct ProcessController {
 
 impl ProcessTopology {
     pub async fn spawn(node_count: usize, grace: Duration) -> anyhow::Result<Self> {
+        Self::spawn_with_process_group(node_count, grace, false).await
+    }
+
+    pub(crate) async fn spawn_with_process_group(
+        node_count: usize,
+        grace: Duration,
+        isolate_process_group: bool,
+    ) -> anyhow::Result<Self> {
         // `StressConfig::validate` rejects this combination at the CLI, but
         // the topology layer also asserts it so direct test callers cannot
         // construct an incoherent multi-process oracle setup.
@@ -122,11 +142,14 @@ impl ProcessTopology {
         for idx in 0..node_count {
             let data_dir = tmp_root.path().join(format!("node-{idx}"));
             std::fs::create_dir_all(&data_dir)?;
-            let handle = spawn_child(ChildSpec {
-                binary: binary.clone(),
-                data_dir,
-                failpoints_env: None,
-            })
+            let handle = spawn_child_in_group(
+                ChildSpec {
+                    binary: binary.clone(),
+                    data_dir,
+                    failpoints_env: None,
+                },
+                isolate_process_group,
+            )
             .await?;
             let resolved = resolve_bound_addr(&handle).await?;
             let port = parse_port(&resolved).with_context(|| {
@@ -360,11 +383,11 @@ impl ChaosController for ProcessController {
                     reason: format!("SIGSTOP(pid={pid}): {e}"),
                 };
             }
+            let mut resume = ResumeOnDrop(Some(target));
             tokio::time::sleep(dur).await;
-            // Best-effort: even if SIGCONT errors (e.g. process died
-            // between stop and resume), the chaos op as a whole is
-            // recorded so the supervisor accounts for the window.
-            if let Err(e) = kill(target, Signal::SIGCONT) {
+            let result = kill(target, Signal::SIGCONT);
+            resume.0 = None;
+            if let Err(e) = result {
                 return ChaosOutcome::Failed {
                     reason: format!("SIGCONT(pid={pid}): {e}"),
                 };
@@ -451,6 +474,7 @@ mod tests {
     fn stub_handle(logs: Vec<&str>) -> Arc<ChildHandle> {
         let buffer: VecDeque<String> = logs.into_iter().map(String::from).collect();
         Arc::new(ChildHandle {
+            isolate_process_group: false,
             child: parking_lot::Mutex::new(None),
             pid: AtomicU32::new(0),
             addr: OnceLock::new(),

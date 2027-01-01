@@ -61,10 +61,12 @@ runs:
           KINDS=$(jq -r '.violations[].kind' "$REPORT_JSON" | sort -u | paste -sd, -)
           OUTCOME=$(jq -r '.outcome' "$REPORT_JSON")
           COUNT=$(jq -r '.violations | length' "$REPORT_JSON")
+          CLIENT_ERRORS=$(jq -c '(.client_errors // [])[:5]' "$REPORT_JSON")
         else
           KINDS="no-report"
           OUTCOME="no-report"
           COUNT="0"
+          CLIENT_ERRORS="[]"
         fi
         # Default-empty fallback keeps the signature stable when the run
         # exited non-zero with zero recorded violations (e.g. liveness
@@ -79,6 +81,7 @@ runs:
           echo "kinds=${KINDS}"
           echo "outcome=${OUTCOME}"
           echo "count=${COUNT}"
+          echo "client-errors=${CLIENT_ERRORS}"
         } >> "$GITHUB_OUTPUT"
         echo "Computed dedupe signature: ${SIG} (kinds=${KINDS}, outcome=${OUTCOME})"
 
@@ -109,9 +112,15 @@ runs:
         REPO: ${{ github.repository }}
         RUN_ID: ${{ inputs.run-id }}
         ARTIFACT: ${{ inputs.artifact-name }}
+        KINDS: ${{ steps.sig.outputs.kinds }}
+        CLIENT_ERRORS: ${{ steps.sig.outputs.client-errors }}
       run: |
         set -euo pipefail
         BODY="Reproduced again in run [${RUN_ID}](https://github.com/${REPO}/actions/runs/${RUN_ID}). Artifact: \`${ARTIFACT}\`."
+        if [ "$KINDS" = none ] && [ "$CLIENT_ERRORS" != '[]' ]; then
+          printf -v BODY '%s\n\n**First client task errors (full set in artifact):**\n\n```\n%s\n```' \
+            "$BODY" "$(jq -c '.[]' <<< "$CLIENT_ERRORS")"
+        fi
         gh issue comment "$EXISTING_NUMBER" --repo "$REPO" --body "$BODY"
 
     - name: Open new issue
@@ -125,6 +134,7 @@ runs:
         KINDS: ${{ steps.sig.outputs.kinds }}
         OUTCOME: ${{ steps.sig.outputs.outcome }}
         COUNT: ${{ steps.sig.outputs.count }}
+        CLIENT_ERRORS: ${{ steps.sig.outputs.client-errors }}
         ARTIFACT: ${{ inputs.artifact-name }}
         RUN_ID: ${{ inputs.run-id }}
         REPO: ${{ github.repository }}
@@ -132,9 +142,11 @@ runs:
       run: |
         set -euo pipefail
 
-        # First few violation summaries inlined for at-a-glance context; the
-        # full JSON and the schedule live in the uploaded artifact.
-        if [ -s "$REPORT_JSON" ] && jq -e '.violations' "$REPORT_JSON" >/dev/null 2>&1; then
+        SAMPLE_LABEL="First violations"
+        if [ "$KINDS" = none ] && [ "$CLIENT_ERRORS" != '[]' ]; then
+          SAMPLE_LABEL="First client task errors"
+          SAMPLE=$(jq -c '.[]' <<< "$CLIENT_ERRORS")
+        elif [ -s "$REPORT_JSON" ] && jq -e '.violations' "$REPORT_JSON" >/dev/null 2>&1; then
           SAMPLE=$(jq -c '.violations[:5][]' "$REPORT_JSON")
         else
           SAMPLE="(no report.json produced -- check workflow logs)"
@@ -157,7 +169,7 @@ runs:
 
         **Failing run:** https://github.com/${REPO}/actions/runs/${RUN_ID}
 
-        **First violations (full set in artifact):**
+        **${SAMPLE_LABEL} (full set in artifact):**
 
         \`\`\`
         ${SAMPLE}

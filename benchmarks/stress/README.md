@@ -74,7 +74,7 @@ The text report ends with:
 |---|---|
 | 0 | Run completed without invariant violations or client task errors |
 | 1 | Run completed; at least one invariant violation (real tsoracle bug) |
-| 2 | Configuration / programmer error |
+| 2 | Configuration, programmer, or client task error |
 | 3 | Harness or environment error |
 | 130 | SIGINT |
 

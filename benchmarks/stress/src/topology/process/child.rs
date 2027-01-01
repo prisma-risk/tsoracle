@@ -56,6 +56,7 @@ const LOG_RING_CAPACITY: usize = 64;
 /// Per-child runtime state. Shared across the spawn/respawn paths, the
 /// reaper task, and the stdio-capture tasks via an outer `Arc`.
 pub struct ChildHandle {
+    pub(super) isolate_process_group: bool,
     /// The currently-living `Child`, if any. `None` between the moment the
     /// reaper takes ownership (to call `wait()`) and the moment `spawn_into`
     /// re-fills the slot during a respawn.
@@ -87,8 +88,9 @@ pub struct ChildHandle {
 }
 
 impl ChildHandle {
-    fn empty(binary: PathBuf, data_dir: PathBuf) -> Self {
+    fn empty(binary: PathBuf, data_dir: PathBuf, isolate_process_group: bool) -> Self {
         Self {
+            isolate_process_group,
             child: Mutex::new(None),
             pid: AtomicU32::new(0),
             addr: OnceLock::new(),
@@ -115,7 +117,18 @@ pub struct ChildSpec {
 /// Spawn a fresh child for a brand-new node. Returns an `Arc<ChildHandle>`
 /// owning the `Child` plus the metadata needed for later respawns.
 pub async fn spawn_child(spec: ChildSpec) -> anyhow::Result<Arc<ChildHandle>> {
-    let handle = Arc::new(ChildHandle::empty(spec.binary, spec.data_dir));
+    spawn_child_in_group(spec, false).await
+}
+
+pub(super) async fn spawn_child_in_group(
+    spec: ChildSpec,
+    isolate_process_group: bool,
+) -> anyhow::Result<Arc<ChildHandle>> {
+    let handle = Arc::new(ChildHandle::empty(
+        spec.binary,
+        spec.data_dir,
+        isolate_process_group,
+    ));
     spawn_into(&handle, spec.failpoints_env.as_deref()).await?;
     Ok(handle)
 }
@@ -148,6 +161,10 @@ pub async fn spawn_into(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if handle.isolate_process_group {
+        // The harness handles Ctrl-C and stops the child after the clients finish.
+        cmd.process_group(0);
+    }
     if let Some(fp) = failpoints_env {
         cmd.env("FAILPOINTS", fp);
     }
@@ -221,6 +238,7 @@ mod tests {
         let handle = Arc::new(ChildHandle::empty(
             PathBuf::from("/nonexistent"),
             PathBuf::from("/nonexistent"),
+            false,
         ));
         for i in 0..(LOG_RING_CAPACITY + 5) {
             push_log_line(&handle, format!("line {i}"));
