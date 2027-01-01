@@ -182,3 +182,33 @@ fn process_killer_loop_smoke_maintains_invariants() {
         report.violations,
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelled_pause_resumes_the_server_process() {
+    use stress::topology::ChaosController;
+    use stress::topology::process::ProcessTopology;
+
+    let controller = ProcessTopology::spawn(1, Duration::ZERO)
+        .await
+        .unwrap()
+        .controller;
+    let client = tsoracle_client::Client::connect(controller.endpoints())
+        .await
+        .unwrap();
+    client.get_ts().await.unwrap();
+
+    // The first poll stops the process. The timeout then drops the pause before it can end.
+    tokio::time::timeout(
+        Duration::from_millis(100),
+        controller.pause_leader(Duration::from_secs(60)),
+    )
+    .await
+    .expect_err("the pause must still be active");
+
+    tokio::time::timeout(Duration::from_secs(10), client.get_ts())
+        .await
+        .expect("the server process is still stopped")
+        .unwrap();
+    Box::new(controller).shutdown().await;
+}

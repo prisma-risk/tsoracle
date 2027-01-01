@@ -64,8 +64,7 @@ pub fn parse_count(input: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("overflow parsing {input:?}"))
 }
 
-use std::future::{Future, pending, ready};
-use std::pin::pin;
+use std::future::{Future, pending};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -127,15 +126,6 @@ pub(crate) fn new_histogram() -> Histogram<u64> {
 /// Returns the `Report`. The `Outcome` carried inside maps to the exit code
 /// the CLI uses for process exit (see `Outcome::exit_code`).
 pub fn run(cfg: StressConfig) -> Result<Report, anyhow::Error> {
-    run_inner(cfg, false)
-}
-
-/// Run until the configured end or Ctrl-C, then stop all clients and servers.
-pub fn run_interruptible(cfg: StressConfig) -> Result<Report, anyhow::Error> {
-    run_inner(cfg, true)
-}
-
-fn run_inner(cfg: StressConfig, interruptible: bool) -> Result<Report, anyhow::Error> {
     cfg.validate().map_err(anyhow::Error::msg)?;
 
     // --- Build runtimes (server, client, control). ---
@@ -154,22 +144,6 @@ fn run_inner(cfg: StressConfig, interruptible: bool) -> Result<Report, anyhow::E
         .thread_name("stress-control")
         .enable_all()
         .build()?;
-
-    // Register the signal listener before starting external children.
-    let mut interrupt = pin!(async {
-        if interruptible {
-            tokio::signal::ctrl_c().await
-        } else {
-            pending().await
-        }
-    });
-    let mut interruption = client_rt.block_on(async {
-        tokio::select! {
-            biased;
-            result = interrupt.as_mut() => Some(result),
-            () = ready(()) => None,
-        }
-    });
 
     // --- Resolve schedule. ---
     let schedule = resolve_schedule(&cfg)?;
@@ -228,11 +202,7 @@ fn run_inner(cfg: StressConfig, interruptible: bool) -> Result<Report, anyhow::E
             }
             #[cfg(unix)]
             {
-                let topo = server_rt.block_on(ProcessTopology::spawn_with_process_group(
-                    cfg.nodes,
-                    grace,
-                    interruptible,
-                ))?;
+                let topo = server_rt.block_on(ProcessTopology::spawn(cfg.nodes, grace))?;
                 let endpoints = topo.controller.endpoints();
                 // Wire the per-child reaper tasks to the supervisor BEFORE
                 // returning. set_liveness_tx is synchronous but spawns
@@ -289,15 +259,6 @@ fn run_inner(cfg: StressConfig, interruptible: bool) -> Result<Report, anyhow::E
 
         // --ops mode is not yet wired; use the placeholder duration.
         let duration = cfg.duration.unwrap_or(Duration::from_secs(30));
-        let end_run = async {
-            if interruption.is_none() {
-                tokio::select! {
-                    () = tokio::time::sleep(duration) => {},
-                    result = interrupt => interruption = Some(result),
-                }
-            }
-        };
-
         let (client_errors, client_join_error) = drive_clients(
             &mut controller_slot,
             &schedule,
@@ -305,7 +266,7 @@ fn run_inner(cfg: StressConfig, interruptible: bool) -> Result<Report, anyhow::E
             t0,
             &stop,
             handles,
-            end_run,
+            tokio::time::sleep(duration),
         )
         .await;
 
@@ -320,7 +281,6 @@ fn run_inner(cfg: StressConfig, interruptible: bool) -> Result<Report, anyhow::E
         let _ = server_handle.await;
     });
     let (elapsed, client_errors, client_join_error) = client_result?;
-    let interrupted = interruption.transpose()?.is_some();
 
     // Drop the outer event_tx so the supervisor sees channel closure.
     drop(event_tx);
@@ -349,9 +309,7 @@ fn run_inner(cfg: StressConfig, interruptible: bool) -> Result<Report, anyhow::E
         max: merged.max(),
         mean: merged.mean() as u64,
     };
-    let outcome = if interrupted {
-        Outcome::Interrupted
-    } else if !supervisor_outcome.violations.is_empty() {
+    let outcome = if !supervisor_outcome.violations.is_empty() {
         Outcome::InvariantViolation
     } else if let Some(kind) = client_join_error {
         Outcome::HarnessError { kind }
@@ -458,24 +416,9 @@ async fn drive_clients(
 /// outcome. Used by CI as a positive control for the report + exit-code
 /// pipeline. Returns a `Report` whose `outcome` MUST be
 /// `Outcome::InvariantViolation`.
-pub fn run_inject_violation(cfg: StressConfig) -> Result<Report, anyhow::Error> {
-    inject_violation_with(cfg, run)
-}
-
-/// Run the invariant violation self-test with interrupt handling.
-pub fn run_inject_violation_interruptible(cfg: StressConfig) -> Result<Report, anyhow::Error> {
-    inject_violation_with(cfg, run_interruptible)
-}
-
-fn inject_violation_with(
-    mut cfg: StressConfig,
-    run: impl FnOnce(StressConfig) -> Result<Report, anyhow::Error>,
-) -> Result<Report, anyhow::Error> {
+pub fn run_inject_violation(mut cfg: StressConfig) -> Result<Report, anyhow::Error> {
     cfg.duration = Some(Duration::from_secs(3));
     let mut report = run(cfg)?;
-    if matches!(report.outcome, Outcome::Interrupted) {
-        return Ok(report);
-    }
     report.violations.push(crate::violation::Violation {
         kind: crate::violation::ViolationKind::Monotonicity {
             prev: tsoracle_core::Timestamp(u64::MAX),

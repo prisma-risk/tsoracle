@@ -185,7 +185,7 @@ fn build_config(a: &RunArgs) -> StressConfig {
 fn run_cmd(args: RunArgs) -> ExitCode {
     let cfg = build_config(&args);
     let json_mode = cfg.json;
-    match stress::run_interruptible(cfg) {
+    match stress::run(cfg) {
         Ok(report) => {
             if json_mode {
                 println!("{}", report.render_json());
@@ -252,7 +252,7 @@ fn replay_cmd(args: ReplayArgs) -> ExitCode {
         schedule_out: None,
         ci_smoke: false,
     };
-    match stress::run_interruptible(cfg) {
+    match stress::run(cfg) {
         Ok(report) => {
             print!("{}", report.render_text());
             let code = report.outcome.exit_code();
@@ -296,7 +296,7 @@ fn inject_violation_cmd(args: InjectArgs) -> ExitCode {
         schedule_out: None,
         ci_smoke: false,
     };
-    match stress::run_inject_violation_interruptible(cfg) {
+    match stress::run_inject_violation(cfg) {
         Ok(report) => {
             print!("{}", report.render_text());
             // Must be 1 if supervisor + exit-code mapping is wired correctly.
